@@ -29,6 +29,13 @@ export class OpenAICompatibleProvider implements LLMProvider {
       signal: params.signal,
       body: JSON.stringify({
         model: this.config.model,
+        // 会话不保存推理内容。DeepSeek 思考模式下的工具续轮要求完整回传该字段。
+        thinking:
+          params.tools?.length &&
+          this.config.model === "deepseek-flash" &&
+          new URL(this.config.baseUrl).origin === "https://api.deepseek.com"
+            ? { type: "disabled" }
+            : undefined,
         messages: [
           ...(params.systemPrompt
             ? [{ role: "system" as const, content: redact(params.systemPrompt) }]

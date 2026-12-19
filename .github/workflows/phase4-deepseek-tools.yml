@@ -1,0 +1,37 @@
+name: DeepSeek read_file acceptance
+on:
+  push:
+    branches: [codex/phase4-validation]
+    paths: [.github/workflows/phase4-deepseek-tools.yml]
+permissions:
+  contents: read
+jobs:
+  read-file:
+    if: github.repository == 'jiangtengjin/code-agent-cli' && github.event.before == '48c530eeb5e7902ea6a523ffd0450d16d584cc1a' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install locked dependencies and verify offline before using credentials
+        run: |
+          set -eu
+          npm install --global pnpm@10.13.1 --ignore-scripts --no-fund --no-audit
+          node -e "const fs=require('node:fs'), p='pnpm-lock.yaml';fs.writeFileSync(p,fs.readFileSync(p,'utf8').replace(/, tarball: https:\/\/registry\.npmmirror\.com\/[^}]+/g,''))"
+          pnpm install --frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org/
+          pnpm exec vitest run tests/integration/deepseek-tools.test.ts tests/unit/llm/openai-compat.test.ts
+          pnpm exec tsc --noCheck --target es2022 --module esnext --moduleResolution bundler --rootDir . --outDir .live tests/integration/deepseek-tools-live.ts
+          node --input-type=module -e 'import {checkDeepSeekTools} from "./.live/tests/integration/deepseek-tools-live.js"; if ((await checkDeepSeekTools()).reason !== "MISSING_SECRET") process.exit(1)'
+      - name: Two completions and one isolated read
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          const key = process.env.DEEPSEEK_API_KEY;
+          delete process.env.DEEPSEEK_API_KEY;
+          const { checkDeepSeekTools } = await import("./.live/tests/integration/deepseek-tools-live.js");
+          const result = await checkDeepSeekTools(key);
+          console.log("DEEPSEEK_TOOLS_RESULT", JSON.stringify(result));
+          if (!result.ok) process.exitCode = 1;
+          JS

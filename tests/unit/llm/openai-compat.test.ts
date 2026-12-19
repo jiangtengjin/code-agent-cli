@@ -49,6 +49,26 @@ describe("OpenAICompatibleProvider", () => {
     expect(body.messages[1].role).toBe("user");
   });
 
+  it.each([
+    ["https://api.deepseek.com/v1", "deepseek-flash", true, { type: "disabled" }],
+    ["https://api.deepseek.com", "deepseek-flash", false, undefined],
+    ["https://api.deepseek.com/v1", "other", true, undefined],
+    ["https://api.deepseek.com.example.com/v1", "deepseek-flash", true, undefined],
+  ] as const)(
+    "只在官方 Flash 工具请求关闭思考模式 %s %s %s",
+    async (baseUrl, model, tools, expected) => {
+      mockFetch.mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "ok" } }] }));
+      const provider = new OpenAICompatibleProvider({ baseUrl, model, apiKey: "sk-fake" });
+      await provider.chat({
+        messages: [{ role: "user", content: "test" }],
+        tools: tools
+          ? [{ name: "read_file", description: "read", parameters: {}, execute: vi.fn() }]
+          : [],
+      });
+      expect(JSON.parse(mockFetch.mock.calls[0][1].body).thinking).toEqual(expected);
+    },
+  );
+
   it("handles tool_calls in response", async () => {
     mockFetch.mockResolvedValue({
       ok: true,
@@ -84,8 +104,8 @@ describe("OpenAICompatibleProvider", () => {
     });
 
     expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls![0].name).toBe("read_file");
-    expect(result.toolCalls![0].args).toEqual({ path: "test.txt" });
+    expect(result.toolCalls?.[0].name).toBe("read_file");
+    expect(result.toolCalls?.[0].args).toEqual({ path: "test.txt" });
   });
 
   it("throws on 401 error", async () => {
@@ -144,7 +164,7 @@ describe("OpenAICompatibleProvider", () => {
     await provider.chat({
       messages: [{ role: "user", content: "Hi" }],
       signal: abortController.signal,
-    } as any);
+    });
 
     expect(mockFetch.mock.calls[0][1]?.signal).toBe(abortController.signal);
   });
@@ -160,7 +180,7 @@ describe("createProviderFromConfig", () => {
         apiKey: "sk-test",
         baseUrl: "https://api.deepseek.com/v1",
       },
-    } as any);
+    });
 
     expect(provider.name).toBe("openai-compatible");
   });
@@ -180,7 +200,7 @@ describe("createProviderFromConfig", () => {
           apiKey: "sk-code",
         },
       },
-    } as any);
+    });
 
     expect(provider.name).toBe("model-router");
   });
@@ -195,7 +215,7 @@ describe("createProviderFromConfig", () => {
           apiKey: "sk-default",
         },
       },
-    } as any);
+    });
 
     expect(provider.name).toBe("model-router");
   });
