@@ -37,9 +37,16 @@ export const TerminalConfigSchema = z.object({
   timeout: z.number().int().positive("超时时间必须大于 0").optional(),
 });
 
+export const ModelPricingConfigSchema = z.object({
+  inputPerMillion: z.number().nonnegative("输入价格不能为负"),
+  outputPerMillion: z.number().nonnegative("输出价格不能为负"),
+  currency: z.string().min(1).optional(),
+});
+
 export const CostGuardConfigSchema = z.object({
   monthlyBudget: z.number().positive("月预算必须大于 0").optional(),
   warnAtPercent: z.number().min(1, "告警阈值至少为 1").max(100, "告警阈值不能超过 100").optional(),
+  pricing: z.record(ModelPricingConfigSchema).optional(),
 });
 
 export const SessionsConfigSchema = z.object({
@@ -68,3 +75,16 @@ export const ConfigSchema = z.object({
   agents: AgentsConfigSchema.optional(),
   systemPrompt: z.string().optional(),
 });
+
+export const ConfigLayerSchema = ConfigSchema.extend({
+  model: LLMConfigSchema.partial().optional(),
+  models: z.record(LLMConfigSchema.partial()).optional(),
+});
+
+export function validateConfig(value: unknown, partial = false): void {
+  const result = (partial ? ConfigLayerSchema : ConfigSchema).safeParse(value);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    throw new Error(`配置字段不合法：${issue.path.join(".")}`);
+  }
+}

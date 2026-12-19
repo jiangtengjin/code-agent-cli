@@ -7,6 +7,7 @@ import {
   loadAgentDefinitions,
   parseAgentFile,
 } from "../../../src/agents/loader.js";
+import { resolveTrust, revokeTrust, trustWorkspace } from "../../../src/permissions/trust.js";
 
 vi.mock("../../../src/utils/logger.js", () => ({
   warn: vi.fn(),
@@ -64,11 +65,7 @@ describe("parseAgentFile", () => {
   });
 
   it("applies a default iteration cap when unspecified", () => {
-    const definition = parseAgentFile(
-      "/agents/a.md",
-      "---\ndescription: d\n---\nbody",
-      "project",
-    );
+    const definition = parseAgentFile("/agents/a.md", "---\ndescription: d\n---\nbody", "project");
 
     expect(definition?.maxIterations).toBe(15);
   });
@@ -92,7 +89,7 @@ describe("parseAgentFile", () => {
   it("strips quotes from scalar values", () => {
     const definition = parseAgentFile(
       "/agents/a.md",
-      '---\ndescription: "quoted desc"\nmodel: \'fast\'\n---\nbody',
+      "---\ndescription: \"quoted desc\"\nmodel: 'fast'\n---\nbody",
       "project",
     );
 
@@ -110,18 +107,16 @@ describe("parseAgentFile", () => {
     expect(definition?.tools).toEqual(["read_file", "grep_search"]);
   });
 
-  it("leaves tools undefined when absent so the agent inherits all tools", () => {
-    const definition = parseAgentFile(
-      "/agents/a.md",
-      "---\ndescription: d\n---\nbody",
-      "project",
-    );
+  it("leaves tools undefined when absent so read-only defaults apply", () => {
+    const definition = parseAgentFile("/agents/a.md", "---\ndescription: d\n---\nbody", "project");
 
     expect(definition?.tools).toBeUndefined();
   });
 
   it("skips files without a description", () => {
-    expect(parseAgentFile("/agents/a.md", "---\ntools: [read_file]\n---\nbody", "project")).toBeUndefined();
+    expect(
+      parseAgentFile("/agents/a.md", "---\ntools: [read_file]\n---\nbody", "project"),
+    ).toBeUndefined();
   });
 
   it("skips files with an empty body", () => {
@@ -166,6 +161,7 @@ describe("loadAgentDefinitions", () => {
   });
 
   afterEach(() => {
+    revokeTrust(workspace);
     rmSync(workspace, { recursive: true, force: true });
   });
 
@@ -179,9 +175,24 @@ describe("loadAgentDefinitions", () => {
     expect(loadAgentDefinitions(workspace)).toEqual([]);
   });
 
+  it("项目 Agent 需要当前信任，文件变化或撤销立即使其失效", () => {
+    writeProjectAgent("explorer.md", "---\ndescription: explore\n---\nprompt");
+    expect(loadAgentDefinitions(workspace)).toEqual([]);
+    trustWorkspace(workspace, workspace);
+    expect(loadAgentDefinitions(workspace)).toHaveLength(1);
+    writeProjectAgent("explorer.md", "---\ndescription: explore\n---\nchanged");
+    expect(loadAgentDefinitions(workspace)).toEqual([]);
+    expect(resolveTrust(workspace).trusted).toBe(false);
+    trustWorkspace(workspace, workspace);
+    expect(loadAgentDefinitions(workspace)[0].systemPrompt).toBe("changed");
+    revokeTrust(workspace);
+    expect(loadAgentDefinitions(workspace)).toEqual([]);
+  });
+
   it("loads project agent definitions", () => {
     writeProjectAgent("explorer.md", "---\ndescription: explore\n---\nprompt");
 
+    trustWorkspace(workspace, workspace);
     const definitions = loadAgentDefinitions(workspace);
 
     expect(definitions).toHaveLength(1);
@@ -197,6 +208,7 @@ describe("loadAgentDefinitions", () => {
     writeProjectAgent("no-description.md", "---\ntools: [read_file]\n---\nprompt");
     writeProjectAgent("empty-body.md", "---\ndescription: d\n---\n");
 
+    trustWorkspace(workspace, workspace);
     const definitions = loadAgentDefinitions(workspace);
 
     expect(definitions.map((entry) => entry.name)).toEqual(["good"]);
@@ -208,6 +220,7 @@ describe("loadAgentDefinitions", () => {
     writeFileSync(join(dir, "notes.txt"), "not an agent", "utf-8");
     writeFileSync(join(dir, "real.md"), "---\ndescription: d\n---\nprompt", "utf-8");
 
+    trustWorkspace(workspace, workspace);
     expect(loadAgentDefinitions(workspace).map((entry) => entry.name)).toEqual(["real"]);
   });
 
@@ -242,6 +255,10 @@ describe("loadAgentDefinitions", () => {
     writeProjectAgent("shared.md", "---\ndescription: project desc\n---\nproject prompt");
 
     try {
+      expect(loadAgentDefinitions(workspace)).toEqual([
+        expect.objectContaining({ source: "global", description: "global desc" }),
+      ]);
+      trustWorkspace(workspace, workspace);
       const definitions = loadAgentDefinitions(workspace);
 
       expect(definitions).toHaveLength(1);

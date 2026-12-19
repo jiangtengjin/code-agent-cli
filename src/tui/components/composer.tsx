@@ -1,5 +1,7 @@
 import { Box, Text } from "ink";
 import type { ReactElement } from "react";
+import { redactText } from "../../utils/redact.js";
+import { wrapColumns } from "../shell/columns.js";
 import type { ShellCommandSuggestion } from "../shell/router.js";
 import { SHELL_SHORTCUT_HINTS } from "../shell/shortcuts.js";
 
@@ -7,6 +9,7 @@ import { SHELL_SHORTCUT_HINTS } from "../shell/shortcuts.js";
 export const MAX_VISIBLE_SUGGESTIONS = 6;
 
 export interface ComposerProps {
+  columns?: number;
   draft: string;
   note?: string;
   suggestions?: ShellCommandSuggestion[];
@@ -52,6 +55,7 @@ function renderSuggestion(suggestion: ShellCommandSuggestion, isSelected: boolea
 }
 
 export function Composer({
+  columns = 80,
   draft,
   note,
   suggestions = [],
@@ -74,9 +78,13 @@ export function Composer({
       ) : null}
       <Box>
         <Text color="cyan">{isBusy ? "◐ " : "❯ "}</Text>
-        {draft ? <Text>{draft}</Text> : <Text dimColor>描述你要做的事，或输入 / 查看命令</Text>}
+        {draft ? (
+          <Text>{wrapColumns(redactText(draft), columns - 2).join("\n")}</Text>
+        ) : (
+          <Text dimColor>描述你要做的事，或输入 / 查看命令</Text>
+        )}
       </Box>
-      {note ? <Text color="yellow">{`  ${note}`}</Text> : null}
+      {note ? <Text color="yellow">{`  ${redactText(note)}`}</Text> : null}
       <Text dimColor>{`  ${SHELL_SHORTCUT_HINTS.join("  ·  ")}`}</Text>
     </Box>
   );

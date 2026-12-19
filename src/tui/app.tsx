@@ -1,4 +1,4 @@
-import { useStdin } from "ink";
+import { useStdin, useStdout } from "ink";
 import {
   useCallback,
   useEffect,
@@ -23,7 +23,12 @@ import {
   selectPaletteItem,
   setPaletteQuery,
 } from "./hooks/use-command-palette.js";
-import { ApprovalsScene } from "./scenes/approvals.js";
+import {
+  type ApprovalSelection,
+  ApprovalsScene,
+  approvalPages,
+  pendingApprovals,
+} from "./scenes/approvals.js";
 import { ChatScene } from "./scenes/chat.js";
 import { MCPScene } from "./scenes/mcp.js";
 import { PlaceholderScene } from "./scenes/placeholder.js";
@@ -31,6 +36,7 @@ import { ResumeScene } from "./scenes/resume.js";
 import { ReviewScene } from "./scenes/review.js";
 import { SettingsScene } from "./scenes/settings.js";
 import { TasksScene } from "./scenes/tasks.js";
+import { dropLastGrapheme } from "./shell/columns.js";
 import {
   ROOT_SCENE,
   completeSlashCommand,
@@ -38,7 +44,7 @@ import {
   getCommandSuggestions,
   parseGotoCommand,
 } from "./shell/router.js";
-import { dispatchShortcut, normalizeKeyInput } from "./shell/shortcuts.js";
+import { type KeyDescriptor, createKeyDecoder, dispatchShortcut } from "./shell/shortcuts.js";
 import {
   type ShellState,
   createInitialShellState,
@@ -53,6 +59,7 @@ export interface TUIAppProps {
   capabilities: TerminalCapabilities;
   shellState?: ShellState;
   shellStore?: Pick<ShellStore, "getState" | "subscribe" | "navigate">;
+  onInterrupt?: () => void;
   onSubmitTask?: (input: string) => Promise<unknown> | unknown;
   onExecuteCommand?: (input: string) =>
     | Promise<{ handled: boolean; note?: string; navigateTo?: TUIScene }>
@@ -63,13 +70,22 @@ export interface TUIAppProps {
       };
 }
 
-function renderScene(state: ShellState) {
-  const pendingApprovalCount = state.approvals.items.filter(
-    (approval) => approval.status === "pending",
-  ).length;
-
+function renderScene(
+  state: ShellState,
+  selection: ApprovalSelection | undefined,
+  columns: number,
+  color: boolean,
+) {
   if (state.activeScene === "chat") {
-    return <ChatScene chat={state.chat} pendingApprovalCount={pendingApprovalCount} />;
+    const pending = pendingApprovals(state.approvals);
+    return (
+      <ChatScene
+        chat={state.chat}
+        color={color}
+        pendingApproval={pending[0]}
+        pendingApprovalCount={pending.length}
+      />
+    );
   }
 
   if (state.activeScene === "tasks") {
@@ -77,7 +93,7 @@ function renderScene(state: ShellState) {
   }
 
   if (state.activeScene === "approvals") {
-    return <ApprovalsScene approvals={state.approvals} />;
+    return <ApprovalsScene approvals={state.approvals} selection={selection} columns={columns} />;
   }
 
   if (state.activeScene === "resume") {
@@ -116,6 +132,7 @@ export function TUIApp({
   capabilities,
   shellState,
   shellStore,
+  onInterrupt,
   onSubmitTask,
   onExecuteCommand,
 }: TUIAppProps) {
@@ -127,6 +144,11 @@ export function TUIApp({
   const [suggestionIndex, setSuggestionIndex] = useState(0);
   const [isBusy, setIsBusy] = useState(false);
   const { stdin, setRawMode } = useStdin();
+  const { stdout } = useStdout();
+  const [columns, setColumns] = useState(stdout.columns || 80);
+  const [selection, setSelection] = useState<ApprovalSelection>();
+  const selectionRef = useRef<ApprovalSelection>();
+  const keyHandlerRef = useRef<(key: KeyDescriptor) => void>();
   const composerDraftRef = useRef(composerDraft);
   const paletteRef = useRef(palette);
   const panelRef = useRef(activePanel);
@@ -147,6 +169,20 @@ export function TUIApp({
   const suggestions = useMemo(() => getCommandSuggestions(composerDraft), [composerDraft]);
   const suggestionsRef = useRef(suggestions);
   const activeSceneRef = useRef(state.activeScene);
+  const approvalsRef = useRef(state.approvals);
+  const draftApprovalId = useRef<string>();
+
+  // 一旦展示过选择，就只按 ID 追踪。旧项结算后不把迟到的 Y 转交给新项。
+  useLayoutEffect(() => {
+    approvalsRef.current = state.approvals;
+    selectionRef.current = selection;
+    if (state.activeScene !== "approvals") {
+      setSelection(undefined);
+    } else if (!selection) {
+      const first = pendingApprovals(state.approvals)[0];
+      if (first) setSelection({ id: first.id, page: 0 });
+    }
+  }, [selection, state.activeScene, state.approvals]);
 
   useEffect(() => {
     composerDraftRef.current = composerDraft;
@@ -196,7 +232,7 @@ export function TUIApp({
     setPalette((current) => closePalette(current));
   }, []);
 
-  // 命令面板的键盘交互复用同一个 stdin 处理入口（见下方 handleData），
+  // 命令面板的键盘交互复用同一个 stdin 处理入口（见下方 handleKey），
   // 这样既兼容 ink-testing-library（useInput 需要 stdin.ref，测试桩不支持），
   // 也保证面板与 composer 不会同时消费按键。
 
@@ -210,15 +246,38 @@ export function TUIApp({
       return;
     }
 
+    const resize = () => setColumns(stdout.columns || 80);
+    stdout.on("resize", resize);
     setRawMode(true);
+    if (stdout.isTTY) stdout.write("\x1b[?2004h");
 
     return () => {
+      if (stdout.isTTY) stdout.write("\x1b[?2004l");
+      stdout.removeListener("resize", resize);
       setRawMode(false);
     };
-  }, [stdin, setRawMode]);
+  }, [stdin, stdout, setRawMode]);
 
   useLayoutEffect(() => {
-    const submitDraft = (draft: string) => {
+    const submitDraft = (input: string) => {
+      if (input.startsWith("/") && input.includes("\n")) {
+        setComposerNote("本地命令请单行输入");
+        return;
+      }
+      let draft = input;
+      // 短命令也只能批准开始输入时所见的那一项。
+      if (/^\/(?:approve|reject)$/u.test(draft)) {
+        const pending = pendingApprovals(approvalsRef.current);
+        if (pending.length !== 1 || pending[0].id !== draftApprovalId.current) {
+          setComposerNote(
+            pending.length
+              ? `请指定审批 ID ${pending.map((item) => item.id).join(" ")}`
+              : "当前没有待审批动作",
+          );
+          return;
+        }
+        draft = `${draft} ${pending[0].id}`;
+      }
       // 面板类命令（/help、/status）不落到 controller，纯本地开合。
       const commandMatch = /^\/(\S+)/u.exec(draft);
       if (commandMatch) {
@@ -331,8 +390,47 @@ export function TUIApp({
       setComposerNote(undefined);
     };
 
-    const handleData = (data: string | Buffer) => {
-      const result = dispatchShortcut(normalizeKeyInput(data), {
+    const handleKey = (key: KeyDescriptor) => {
+      if (key.kind === "control" && key.key === "c") {
+        onInterrupt?.();
+        return;
+      }
+      const scene = shellStore?.getState().activeScene ?? activeSceneRef.current;
+      if (
+        scene === "approvals" &&
+        !composerDraftRef.current &&
+        !paletteRef.current.open &&
+        !panelRef.current
+      ) {
+        const pending = pendingApprovals(approvalsRef.current);
+        const selection = selectionRef.current;
+        const index = pending.findIndex((entry) => entry.id === selection?.id);
+        if (key.kind === "arrow" && pending.length) {
+          const next =
+            index < 0
+              ? 0
+              : (index + (key.direction === "down" ? 1 : -1) + pending.length) % pending.length;
+          setSelection({ id: pending[next].id, page: 0 });
+          return;
+        }
+        if (key.kind === "page" && index >= 0 && selection) {
+          const count = approvalPages(pending[index], columns).length;
+          setSelection({
+            ...selection,
+            page: Math.max(0, Math.min(count - 1, selection.page + key.delta)),
+          });
+          return;
+        }
+        if (key.kind === "text" && /^[yn]$/iu.test(key.text) && pending.length) {
+          if (index >= 0 && selection) {
+            submitDraft(
+              `/${key.text.toLowerCase() === "y" ? "approve" : "reject"} ${selection.id}`,
+            );
+          }
+          return;
+        }
+      }
+      const result = dispatchShortcut(key, {
         draft: composerDraftRef.current,
         hasComposer: true,
         paletteOpen: paletteRef.current.open,
@@ -340,7 +438,7 @@ export function TUIApp({
         panelOpen: panelRef.current !== undefined,
         // 直接问 store 要当前场景：ref 由 effect 回填，按键可能比 effect 先到，
         // 那时读 ref 会拿到上一帧的场景，Esc 就会误判成「已在根场景」而失效。
-        activeScene: shellStore?.getState().activeScene ?? activeSceneRef.current,
+        activeScene: scene,
         suggestionCount: suggestionsRef.current.length,
       });
 
@@ -364,11 +462,15 @@ export function TUIApp({
         }
 
         case "delete-char":
-          setComposerDraft((currentDraft) => currentDraft.slice(0, -1));
+          setComposerDraft(dropLastGrapheme);
           setComposerNote(undefined);
           return;
 
         case "insert-char":
+          if (!composerDraftRef.current) {
+            const pending = pendingApprovals(approvalsRef.current);
+            draftApprovalId.current = pending.length === 1 ? pending[0].id : undefined;
+          }
           setComposerDraft((currentDraft) => currentDraft + result.text);
           setComposerNote(undefined);
           return;
@@ -425,12 +527,26 @@ export function TUIApp({
       }
     };
 
-    stdin.on("data", handleData);
+    keyHandlerRef.current = handleKey;
+  }, [
+    onExecuteCommand,
+    onInterrupt,
+    onSubmitTask,
+    shellStore,
+    openCommandPalette,
+    runPaletteSelection,
+    columns,
+  ]);
 
+  useLayoutEffect(() => {
+    // 重绘和窗口调整期间也要保留尚未结束的括号粘贴。
+    const decoder = createKeyDecoder((key) => keyHandlerRef.current?.(key));
+    stdin.on("data", decoder.write);
     return () => {
-      stdin.removeListener("data", handleData);
+      stdin.removeListener("data", decoder.write);
+      decoder.dispose();
     };
-  }, [onExecuteCommand, onSubmitTask, shellStore, stdin, openCommandPalette, runPaletteSelection]);
+  }, [stdin]);
 
   return (
     <ShellFrame
@@ -442,6 +558,7 @@ export function TUIApp({
           <CommandPalette state={palette} />
         ) : (
           <Composer
+            columns={columns}
             draft={composerDraft}
             note={composerNote}
             suggestions={suggestions}
@@ -451,7 +568,7 @@ export function TUIApp({
         )
       }
     >
-      {renderScene(state)}
+      {renderScene(state, selection, columns, capabilities.supportsColor)}
     </ShellFrame>
   );
 }

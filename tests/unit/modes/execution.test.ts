@@ -8,6 +8,15 @@ import { ToolRegistry } from "../../../src/tools/registry.js";
 import type { LLMMessage, LLMResponse } from "../../../src/types/provider.js";
 import type { ToolDefinition } from "../../../src/types/tool.js";
 
+function successfulRead(): ToolDefinition {
+  return {
+    name: "read_context",
+    description: "read",
+    parameters: { type: "object" },
+    execute: vi.fn(async () => ({ success: true, data: "ok" })),
+  };
+}
+
 function createContext(responses: LLMResponse[]) {
   const provider = {
     name: "mock-provider",
@@ -105,11 +114,12 @@ describe("mode execution loop", () => {
       {
         content: "",
         model: "test",
-        toolCalls: [{ id: "call-1", name: "missing_tool", args: {} }],
+        toolCalls: [{ id: "call-1", name: "read_context", args: {} }],
       },
       { content: "done", model: "test" },
     ]);
     context.onMessagesChanged = onMessagesChanged;
+    context.toolRegistry.register(successfulRead());
 
     await new NormalModeHandler().run("use a tool", context);
 
@@ -143,7 +153,13 @@ describe("mode execution loop", () => {
     const result = await new NormalModeHandler().run("use a tool", context);
 
     expect(result).toMatchObject({ iterations: 2, reachedLimit: false });
-    expect(tool.execute).toHaveBeenCalledWith({ path: "README.md" });
+    expect(tool.execute).toHaveBeenCalledWith(
+      { path: "README.md" },
+      expect.objectContaining({
+        callId: expect.stringMatching(/\/main\/1\/0$/),
+        signal: expect.any(AbortSignal),
+      }),
+    );
     expect(messages).toMatchObject([
       { role: "user", content: "use a tool" },
       { role: "assistant", content: null },
@@ -182,7 +198,7 @@ describe("mode execution loop", () => {
     });
   });
 
-  it("denies confirmed tools without executing and records the cancellation", async () => {
+  it("拒绝工具后立即阻止下一轮并记录本地调用和协议 ID", async () => {
     const tool: ToolDefinition = {
       name: "write_file",
       description: "Write a file",
@@ -204,25 +220,34 @@ describe("mode execution loop", () => {
 
     const result = await new NormalModeHandler().run("write a file", context);
 
-    expect(result).toMatchObject({ iterations: 2, reachedLimit: false });
-    expect(confirmToolCall).toHaveBeenCalledWith({
-      id: "call-1",
+    expect(result).toMatchObject({
+      iterations: 1,
+      outcome: { kind: "blocked", code: "USER_REJECTED" },
+    });
+    expect(context.provider.chat).toHaveBeenCalledTimes(1);
+    const localCall = {
+      id: expect.stringMatching(/\/main\/1\/0$/),
       name: "write_file",
       args: { path: "README.md" },
-    });
+    };
+    expect(confirmToolCall).toHaveBeenCalledWith(localCall, expect.stringContaining("write_file"));
     expect(tool.execute).not.toHaveBeenCalled();
-    expect(JSON.parse(String(messages[2].content))).toEqual({
+    expect(messages[2]).toMatchObject({ role: "tool", toolCallId: "call-1" });
+    const rejection = {
       success: false,
-      error: "User cancelled",
-    });
+      code: "USER_REJECTED",
+      status: "denied",
+      error: expect.any(String),
+    };
+    expect(JSON.parse(String(messages[2].content))).toMatchObject(rejection);
     expect(output.onToolResult).toHaveBeenCalledWith(
-      { id: "call-1", name: "write_file", args: { path: "README.md" } },
-      { success: false, error: "User cancelled" },
+      localCall,
+      expect.objectContaining(rejection),
       0,
     );
   });
 
-  it("bypasses confirmation when skipConfirm is true", async () => {
+  it("legacy skipConfirm cannot bypass a required approval", async () => {
     const tool: ToolDefinition = {
       name: "write_file",
       description: "Write a file",
@@ -245,11 +270,11 @@ describe("mode execution loop", () => {
 
     await new NormalModeHandler().run("write a file", context);
 
-    expect(confirmToolCall).not.toHaveBeenCalled();
-    expect(tool.execute).toHaveBeenCalledWith({ path: "README.md" });
-    expect(JSON.parse(String(messages[2].content))).toEqual({
-      success: true,
-      data: "wrote file",
+    expect(confirmToolCall).toHaveBeenCalledTimes(1);
+    expect(tool.execute).not.toHaveBeenCalled();
+    expect(JSON.parse(String(messages[2].content))).toMatchObject({
+      success: false,
+      code: "USER_REJECTED",
     });
   });
 
@@ -272,15 +297,23 @@ describe("mode execution loop", () => {
     ]);
     toolRegistry.register(tool);
 
-    await new NormalModeHandler().run("read a file", context);
-
-    expect(JSON.parse(String(messages[2].content))).toEqual({
+    const result = await new NormalModeHandler().run("read a file", context);
+    expect(result.outcome).toMatchObject({ kind: "failed", code: "TOOL_ERROR" });
+    expect(context.provider.chat).toHaveBeenCalledTimes(1);
+    const failure = {
       success: false,
       error: "disk unavailable",
-    });
+      code: "TOOL_ERROR",
+      status: "failed",
+    };
+    expect(JSON.parse(String(messages[2].content))).toMatchObject(failure);
     expect(output.onToolResult).toHaveBeenCalledWith(
-      { id: "call-1", name: "read_context", args: { path: "README.md" } },
-      { success: false, error: "disk unavailable" },
+      {
+        id: expect.stringMatching(/\/main\/1\/0$/),
+        name: "read_context",
+        args: { path: "README.md" },
+      },
+      expect.objectContaining(failure),
       expect.any(Number),
     );
   });
@@ -289,13 +322,18 @@ describe("mode execution loop", () => {
     const responses = Array.from({ length: 10 }, (_, index) => ({
       content: "",
       model: "test",
-      toolCalls: [{ id: `call-${index}`, name: "missing_tool", args: {} }],
+      toolCalls: [{ id: `call-${index}`, name: "read_context", args: {} }],
     }));
     const { context, output } = createContext(responses);
+    context.toolRegistry.register(successfulRead());
 
     const result = await new NormalModeHandler().run("keep going", context);
 
-    expect(result).toMatchObject({ iterations: 10, reachedLimit: true });
+    expect(result).toMatchObject({
+      iterations: 10,
+      reachedLimit: true,
+      outcome: { kind: "incomplete", code: "ITERATION_LIMIT" },
+    });
     expect(output.onWarning).toHaveBeenCalledWith(
       "Reached max execution steps; the task may be incomplete.",
     );
@@ -305,13 +343,18 @@ describe("mode execution loop", () => {
     const responses = Array.from({ length: 25 }, (_, index) => ({
       content: "",
       model: "test",
-      toolCalls: [{ id: `call-${index}`, name: "missing_tool", args: {} }],
+      toolCalls: [{ id: `call-${index}`, name: "read_context", args: {} }],
     }));
     const { context, output } = createContext(responses);
+    context.toolRegistry.register(successfulRead());
 
     const result = await new AutoModeHandler().run("keep going", context);
 
-    expect(result).toMatchObject({ iterations: 25, reachedLimit: true });
+    expect(result).toMatchObject({
+      iterations: 25,
+      reachedLimit: true,
+      outcome: { kind: "incomplete", code: "ITERATION_LIMIT" },
+    });
     expect(output.onWarning).toHaveBeenCalledWith(
       "Reached max execution steps; the task may be incomplete.",
     );
@@ -352,13 +395,15 @@ describe("mode execution loop", () => {
       expect.objectContaining({ name: "run_terminal" }),
     );
     expect(unsafeTool.execute).not.toHaveBeenCalled();
-    expect(JSON.parse(String(messages[2].content))).toEqual({
+    expect(JSON.parse(String(messages[2].content))).toMatchObject({
       success: false,
+      status: "denied",
+      code: "POLICY_DENIED",
       error: "Unknown tool: run_terminal",
     });
   });
 
-  it("keeps MCP tools visible in edit mode", async () => {
+  it("Edit 不向模型展示 MCP，直接提交也在执行前被拒绝", async () => {
     const mcpTool: ToolDefinition = {
       name: "mcp_github_create_issue",
       description: "Create an issue",
@@ -372,19 +417,102 @@ describe("mode execution loop", () => {
       parameters: { type: "object", properties: {} },
       execute: vi.fn(async () => ({ success: true, data: "ran" })),
     };
-    const { provider, context, toolRegistry } = createContext([{ content: "done", model: "test" }]);
+    const { provider, context, toolRegistry } = createContext([
+      { model: "test", content: "", toolCalls: [{ id: "mcp", name: mcpTool.name, args: {} }] },
+      { content: "done", model: "test" },
+    ]);
     toolRegistry.register(mcpTool);
     toolRegistry.register(terminalTool);
 
-    await new EditModeHandler().run("use mcp", context);
+    const result = await new EditModeHandler().run("use mcp", context);
+    expect(result.outcome).toMatchObject({ kind: "blocked", code: "POLICY_DENIED" });
+    expect(mcpTool.execute).not.toHaveBeenCalled();
+    expect(context.confirmToolCall).not.toHaveBeenCalled();
+    expect(provider.chat).toHaveBeenCalledTimes(1);
 
     const exposedTools = provider.chat.mock.calls[0][0].tools ?? [];
-    expect(exposedTools.map((entry: ToolDefinition) => entry.name)).toEqual([
-      "mcp_github_create_issue",
+    expect(exposedTools).toEqual([]);
+  });
+
+  it("未知工具阻断整批后续调度并补齐工具结果", async () => {
+    const { context, messages, provider } = createContext([
+      {
+        model: "test",
+        content: "",
+        toolCalls: [
+          { id: "first", name: "unknown", args: {} },
+          { id: "second", name: "read_context", args: {} },
+        ],
+      },
+      { model: "test", content: "done" },
+    ]);
+    const sentinel = successfulRead();
+    context.toolRegistry.register(sentinel);
+    const result = await new NormalModeHandler().run("inspect", context);
+    expect(result.outcome).toMatchObject({ kind: "blocked", code: "POLICY_DENIED" });
+    expect(sentinel.execute).not.toHaveBeenCalled();
+    expect(provider.chat).toHaveBeenCalledTimes(1);
+    expect(
+      messages.slice(2).map((m) => [m.toolCallId, JSON.parse(String(m.content)).status]),
+    ).toEqual([
+      ["first", "denied"],
+      ["second", "skipped"],
     ]);
   });
 
-  it("prefers context.systemPrompt over config.systemPrompt", async () => {    const { provider, context } = createContext([{ content: "ok", model: "test" }]);
+  it("同批调用 ID 重复时整个批次零执行", async () => {
+    const call = { id: "duplicate", name: "read_context", args: {} };
+    const { context, messages } = createContext([
+      { model: "test", content: "", toolCalls: [call, call] },
+    ]);
+    const sentinel = successfulRead();
+    context.toolRegistry.register(sentinel);
+    const result = await new NormalModeHandler().run("inspect", context);
+    expect(result.outcome).toMatchObject({ kind: "failed", code: "INVALID_RESPONSE" });
+    expect(sentinel.execute).not.toHaveBeenCalled();
+    expect(messages).toHaveLength(1);
+  });
+
+  it("中断后不执行同批哨兵、不调下一轮且完整配对", async () => {
+    const controller = new AbortController();
+    const { context, messages, provider } = createContext([
+      {
+        model: "test",
+        content: "",
+        toolCalls: [
+          { id: "abort", name: "abort_tool", args: {} },
+          { id: "sentinel", name: "read_context", args: {} },
+        ],
+      },
+      { model: "test", content: "done" },
+    ]);
+    context.abortSignal = controller.signal;
+    const sentinel = successfulRead();
+    context.toolRegistry.registerMany([
+      sentinel,
+      {
+        ...successfulRead(),
+        name: "abort_tool",
+        execute: async () => {
+          controller.abort();
+          throw new DOMException("aborted", "AbortError");
+        },
+      },
+    ]);
+    const result = await new NormalModeHandler().run("cancel", context);
+    expect(result.outcome).toMatchObject({ kind: "cancelled", code: "INTERRUPTED" });
+    expect(sentinel.execute).not.toHaveBeenCalled();
+    expect(provider.chat).toHaveBeenCalledTimes(1);
+    expect(
+      messages.slice(2).map((m) => [m.toolCallId, JSON.parse(String(m.content)).status]),
+    ).toEqual([
+      ["abort", "cancelled"],
+      ["sentinel", "skipped"],
+    ]);
+  });
+
+  it("prefers context.systemPrompt over config.systemPrompt", async () => {
+    const { provider, context } = createContext([{ content: "ok", model: "test" }]);
     context.config.systemPrompt = "from config";
     context.systemPrompt = "from agent";
 

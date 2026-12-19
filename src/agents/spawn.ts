@@ -1,3 +1,4 @@
+import { sameTarget } from "../llm/endpoint.js";
 /**
  * spawn_agent 工具 — 子 agent 委派
  *
@@ -90,7 +91,7 @@ function resolveProvider(
   const modelConfig: LLMConfig | undefined =
     typeof definition.model === "string"
       ? parentContext.config.models?.[definition.model]
-      : definition.model;
+      : undefined;
 
   if (!modelConfig) {
     return {
@@ -175,6 +176,10 @@ function createChildContext(
     messages: [],
     config: parentContext.config,
     systemPrompt: definition.systemPrompt,
+    managed: parentContext.managed,
+    mode: parentContext.mode,
+    cwd: parentContext.cwd,
+    nonInteractive: parentContext.nonInteractive,
     usageTracker,
     costTracker: parentContext.costTracker,
     timing: createTaskTiming(),
@@ -244,9 +249,22 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
 
       const parentContext = deps.parentContext();
       if (parentContext.abortSignal?.aborted) {
-        return { success: false, error: "Aborted" };
+        parentContext.abortSignal.throwIfAborted();
       }
 
+      if (definition.model) {
+        const target =
+          typeof definition.model === "string"
+            ? parentContext.config.models?.[definition.model]
+            : definition.model;
+        const main = parentContext.config.model ?? parentContext.config.models?.default;
+        if (target && (!main || !sameTarget(main, target) || typeof definition.model !== "string"))
+          return {
+            success: false,
+            code: "POLICY_DENIED",
+            error: "子任务不可切换到父任务之外的模型目标",
+          };
+      }
       const agentId = createAgentId(definition.name);
       const { provider, warning } = resolveProvider(definition, parentContext);
       if (warning) {
@@ -255,7 +273,7 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
 
       // 剔除 spawn_agent 自身，与 depth 上限构成双重防递归
       const childToolRegistry = createScopedToolRegistry(
-        parentContext.toolRegistry,
+        createScopedToolRegistry(parentContext.toolRegistry, READ_ONLY_TOOL_PATTERNS),
         definition.tools ?? READ_ONLY_TOOL_PATTERNS,
       );
       childToolRegistry.unregister(SPAWN_AGENT_TOOL_NAME);
@@ -270,12 +288,13 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
         (detail) => deps.onAgentProgress?.(agentId, detail),
       );
 
+      childContext.agentId = agentId;
       deps.onAgentStart?.(agentId, definition, task);
 
       try {
         const result = await runExecutionLoop(task, childContext, definition.maxIterations);
-        parentContext.usageTracker.merge(usageTracker.snapshot());
 
+        if (result.outcome.kind === "cancelled") throw new DOMException("Aborted", "AbortError");
         const content = result.assistantContent?.trim() ?? "";
         if (!content) {
           // 迭代耗尽而未收敛时，子 agent 的探索发现全在它的消息历史里。直接报
@@ -287,12 +306,14 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
           if (!partial) {
             return {
               success: false,
+              code: "CHILD_INCOMPLETE",
               error: `agent ${definition.name} 未返回任何结论`,
             };
           }
 
           return {
             success: false,
+            code: "CHILD_INCOMPLETE",
             error:
               `agent ${definition.name} 在 ${result.iterations} 轮内未收敛，以下是它已经查到的内容，` +
               `可据此判断是补充任务描述重派，还是自行继续：\n${partial}`,
@@ -313,7 +334,6 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
           },
         };
       } catch (error) {
-        parentContext.usageTracker.merge(usageTracker.snapshot());
         const message = error instanceof Error ? error.message : String(error);
         deps.onAgentFinish?.(agentId, false, message);
 
@@ -323,6 +343,8 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): ToolDefinition {
         }
 
         return { success: false, error: `agent ${definition.name} 执行失败：${message}` };
+      } finally {
+        parentContext.usageTracker.merge(usageTracker.snapshot());
       }
     },
   };

@@ -99,21 +99,51 @@ describe("createSpawnAgentTool", () => {
     expect(READ_ONLY_TOOL_PATTERNS).not.toContain("write_file");
   });
 
-  it("honors an explicit tool whitelist including mcp wildcards", async () => {
+  it("子 Agent 声明通配符也不能放宽父级只读能力", async () => {
     const { context, chat } = createParentContext(
       [{ content: "done", model: "test" }],
-      [tool("read_file"), tool("mcp_github_issue"), tool("run_terminal")],
+      [
+        tool("read_file"),
+        tool("list_dir"),
+        tool("write_file"),
+        tool("mcp_github_issue"),
+        tool("run_terminal"),
+      ],
     );
     const spawn = createSpawnAgentTool({
-      definitions: [explorer({ tools: ["read_file", "mcp_*"] })],
+      definitions: [explorer({ tools: ["read_file", "mcp_*", "write_file", "run_terminal"] })],
       parentContext: () => context,
     });
 
     await spawn.execute({ agent_type: "code-explorer", task: "查找" });
 
     const exposed = (chat.mock.calls[0][0].tools ?? []).map((entry: ToolDefinition) => entry.name);
-    expect(exposed.sort()).toEqual(["mcp_github_issue", "read_file"]);
+    expect(exposed).toEqual(["read_file"]);
   });
+
+  it.each(["mcp_github_issue", "write_file", "run_terminal", "spawn_agent"])(
+    "直接提交隐藏的 %s 时不能执行或再次请求模型",
+    async (name) => {
+      const hidden = tool(name);
+      const { context, chat } = createParentContext(
+        [
+          { model: "test", content: "", toolCalls: [{ id: "hidden", name, args: {} }] },
+          { model: "test", content: "done" },
+        ],
+        [hidden, tool("read_file")],
+      );
+      const spawn = createSpawnAgentTool({
+        definitions: [explorer({ tools: ["*"] })],
+        parentContext: () => context,
+      });
+      const result = await spawn.execute({ agent_type: "code-explorer", task: "只读检查" });
+      expect(result.success).toBe(false);
+      expect(hidden.execute).not.toHaveBeenCalled();
+      expect(chat).toHaveBeenCalledTimes(1);
+      expect(context.confirmToolCall).not.toHaveBeenCalled();
+      expect(context.messages).toHaveLength(1);
+    },
+  );
 
   it("strips spawn_agent from the child registry to block recursion", async () => {
     const { context, chat } = createParentContext([{ content: "done", model: "test" }]);
@@ -218,9 +248,9 @@ describe("createSpawnAgentTool", () => {
     const responses = Array.from({ length: 5 }, (_, index) => ({
       content: "",
       model: "test",
-      toolCalls: [{ id: `call-${index}`, name: "missing", args: {} }],
+      toolCalls: [{ id: `call-${index}`, name: "list_dir", args: {} }],
     }));
-    const { context } = createParentContext(responses);
+    const { context, chat } = createParentContext(responses, [tool("list_dir", "")]);
     const spawn = createSpawnAgentTool({
       definitions: [explorer({ maxIterations: 5 })],
       parentContext: () => context,
@@ -229,7 +259,8 @@ describe("createSpawnAgentTool", () => {
     const result = await spawn.execute({ agent_type: "code-explorer", task: "查找" });
 
     expect(result.success).toBe(false);
-    // 未知工具的结果是 success:false，摘要会跳过，故这里确实无进展可回传
+    expect(chat).toHaveBeenCalledTimes(5);
+    expect(result.code).toBe("CHILD_INCOMPLETE");
     expect(result.error).toContain("未返回任何结论");
   });
 
@@ -259,6 +290,7 @@ describe("createSpawnAgentTool", () => {
     const result = await spawn.execute({ agent_type: "code-explorer", task: "查找" });
 
     expect(result.success).toBe(false);
+    expect(result.code).toBe("CHILD_INCOMPLETE");
     expect(result.error).toContain("未收敛");
     expect(result.error).toContain("registry.ts:6");
     expect(result.error).toContain("grep_search");
@@ -307,12 +339,12 @@ describe("createSpawnAgentTool", () => {
       parentContext: () => context,
     });
 
-    await expect(spawn.execute({ agent_type: "code-explorer", task: "查找" })).rejects.toThrow(
-      "aborted",
-    );
+    await expect(
+      spawn.execute({ agent_type: "code-explorer", task: "查找" }),
+    ).rejects.toMatchObject({ name: "AbortError" });
   });
 
-  it("returns an abort result when the parent was already aborted", async () => {
+  it("propagates AbortError before scheduling when the parent was already aborted", async () => {
     const controller = new AbortController();
     controller.abort();
     const { context } = createParentContext([]);
@@ -323,10 +355,80 @@ describe("createSpawnAgentTool", () => {
       parentContext: () => context,
     });
 
-    expect(await spawn.execute({ agent_type: "code-explorer", task: "查找" })).toEqual({
-      success: false,
-      error: "Aborted",
+    await expect(
+      spawn.execute({ agent_type: "code-explorer", task: "查找" }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(context.provider.chat).not.toHaveBeenCalled();
+  });
+
+  it("子任务中断停止同批后续调用，已收到的用量只合并一次", async () => {
+    const abort = new AbortController();
+    const first = tool("read_file");
+    const sentinel = tool("grep_search");
+    first.execute = vi.fn(async () => {
+      abort.abort();
+      throw new DOMException("aborted", "AbortError");
     });
+    const { context, chat } = createParentContext(
+      [
+        {
+          model: "test",
+          content: "",
+          usage: { promptTokens: 5, completionTokens: 4, totalTokens: 9 },
+          toolCalls: [
+            { id: "1", name: first.name, args: {} },
+            { id: "2", name: sentinel.name, args: {} },
+          ],
+        },
+        { model: "test", content: "done" },
+      ],
+      [first, sentinel],
+    );
+    context.abortSignal = abort.signal;
+    const finish = vi.fn();
+    const spawn = createSpawnAgentTool({
+      definitions: [explorer()],
+      parentContext: () => context,
+      onAgentFinish: finish,
+    });
+    await expect(
+      spawn.execute({ agent_type: "code-explorer", task: "查找" }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(sentinel.execute).not.toHaveBeenCalled();
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenCalledWith(expect.any(String), false, expect.any(String));
+    expect(context.usageTracker.snapshot()).toEqual({
+      promptTokens: 5,
+      completionTokens: 4,
+      totalTokens: 9,
+      calls: 1,
+    });
+  });
+
+  it("子 Agent 不可借别名向其他端点发送请求", async () => {
+    const { context, chat } = createParentContext([]);
+    context.config.models = {
+      other: { provider: "deepseek", model: "other", baseUrl: "https://other.invalid/v1" },
+    };
+    const spawn = createSpawnAgentTool({
+      definitions: [explorer({ model: "other" })],
+      parentContext: () => context,
+    });
+    const send = vi.fn(async () => {
+      throw new Error("offline test");
+    });
+    vi.stubGlobal("fetch", send);
+    try {
+      expect(await spawn.execute({ agent_type: "code-explorer", task: "查找" })).toMatchObject({
+        success: false,
+        code: "POLICY_DENIED",
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(chat).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("falls back to the parent provider when the configured model alias is missing", async () => {
@@ -358,9 +460,13 @@ describe("createSpawnAgentTool", () => {
 
     await spawn.execute({ agent_type: "code-explorer", task: "查找注册点" });
 
-    expect(onAgentStart).toHaveBeenCalledWith("agent-1", expect.objectContaining({
-      name: "code-explorer",
-    }), "查找注册点");
+    expect(onAgentStart).toHaveBeenCalledWith(
+      "agent-1",
+      expect.objectContaining({
+        name: "code-explorer",
+      }),
+      "查找注册点",
+    );
     expect(onAgentFinish).toHaveBeenCalledWith("agent-1", true, expect.stringContaining("结论"));
   });
 

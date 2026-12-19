@@ -688,7 +688,7 @@ describe("TUIApp", () => {
     result.stdin.write("\u001B");
     await flushInput();
 
-    expect(result.lastFrame()).not.toContain("hello tui");
+    await vi.waitFor(() => expect(result.lastFrame()).not.toContain("hello tui"));
     result.unmount();
     store.dispose();
   });
@@ -775,7 +775,7 @@ describe("TUIApp", () => {
 
     result.stdin.write("\u001B");
     await flushInput();
-    expect(result.lastFrame()).not.toContain("先出计划，确认后执行");
+    await vi.waitFor(() => expect(result.lastFrame()).not.toContain("先出计划，确认后执行"));
     result.unmount();
     store.dispose();
   });
@@ -838,7 +838,7 @@ describe("TUIApp", () => {
 
     result.stdin.write("\u001B");
     await flushInput();
-    expect(result.lastFrame()).not.toContain("Chat ›");
+    await vi.waitFor(() => expect(result.lastFrame()).not.toContain("Chat ›"));
     result.unmount();
     store.dispose();
   });

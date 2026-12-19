@@ -38,6 +38,10 @@ export function ShellFrame({ state, capabilities, children, panel, footer }: She
               </Box>
             ) : null}
             {children}
+            {!isNestedScene && state.runDetail ? <Text bold>{state.runDetail}</Text> : null}
+            {!isNestedScene && state.lastWarning ? (
+              <Text color="yellow">{state.lastWarning}</Text>
+            ) : null}
           </>
         )}
       </Box>

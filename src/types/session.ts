@@ -1,3 +1,4 @@
+import type { RunResult } from "../core/result.js";
 import type { CostSnapshot } from "../llm/cost-tracker.js";
 import type { UsageSnapshot } from "../session/usage.js";
 import type { ChatMode } from "./mode.js";
@@ -14,6 +15,7 @@ export type SessionStatus =
   | "archived";
 
 export interface SessionSummary {
+  lastRun?: RunResult;
   id: string;
   kind: SessionKind;
   title: string;
@@ -31,7 +33,24 @@ export interface SessionSummary {
   latestAssistantPreview?: string;
 }
 
+export type CallRecord = {
+  callId: string;
+  name: string;
+  target: string;
+  at: string;
+  external: boolean;
+  fingerprint: string;
+};
 export interface SessionState {
+  lastSeq?: number;
+  schemaVersion?: number;
+  readOnly?: string;
+  inFlight?: CallRecord;
+  review?: CallRecord;
+  confirmedActions?: string[];
+  workspaceIdentity?: string;
+  lastRun?: RunResult;
+  activeRun?: Pick<RunResult, "taskId" | "runId">;
   sessionId: string;
   kind: SessionKind;
   mode: ChatMode;
@@ -50,11 +69,28 @@ export interface SessionState {
   parentSessionId?: string;
 }
 
-export type SessionEvent =
+export type SessionEvent = { seq?: number } & (
+  | { type: "call"; createdAt: string; call?: CallRecord }
+  | {
+      type: "review";
+      createdAt: string;
+      review?: CallRecord;
+      decision?: string;
+      fingerprint?: string;
+    }
+  | {
+      type: "run";
+      createdAt: string;
+      run: RunResult;
+      final: boolean;
+      usage?: UsageSnapshot;
+      cost?: CostSnapshot;
+    }
   | { type: "message"; createdAt: string; message: LLMMessage }
   | { type: "status"; createdAt: string; status: SessionStatus; reason?: string }
   | { type: "plan"; createdAt: string; planState: PlanState | null }
   | { type: "fork"; createdAt: string; parentSessionId: string }
   | { type: "archive"; createdAt: string }
   | { type: "clear"; createdAt: string }
-  | { type: "resume"; createdAt: string; fromSessionId?: string };
+  | { type: "resume"; createdAt: string; fromSessionId?: string }
+);

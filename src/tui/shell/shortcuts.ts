@@ -12,7 +12,10 @@
  *   同一时刻只有一层消费按键，避免焦点争抢。
  */
 
+import { StringDecoder } from "node:string_decoder";
+import { stripVTControlCharacters } from "node:util";
 import type { TUIScene } from "../types.js";
+import { dropLastGrapheme } from "./columns.js";
 import { ROOT_SCENE } from "./router.js";
 
 /**
@@ -21,7 +24,12 @@ import { ROOT_SCENE } from "./router.js";
  * 只列真正需要被记住的四个：唤起命令、补全、回退、退出。
  * 其余能力都能从 `/help` 查到，不占用常驻视觉空间。
  */
-export const SHELL_SHORTCUT_HINTS = ["/ 命令", "Tab 补全", "Esc 返回", "Ctrl+C 退出"] as const;
+export const SHELL_SHORTCUT_HINTS = [
+  "/ 命令",
+  "Tab 补全",
+  "Esc 返回",
+  "Ctrl+C 中断或退出",
+] as const;
 
 export type KeyDescriptor =
   | { kind: "escape" }
@@ -29,8 +37,10 @@ export type KeyDescriptor =
   | { kind: "tab" }
   | { kind: "backspace" }
   | { kind: "arrow"; direction: "up" | "down" }
+  | { kind: "page"; delta: -1 | 1 }
   | { kind: "control"; key: string }
   | { kind: "text"; text: string }
+  | { kind: "paste"; text: string }
   | { kind: "unknown" };
 
 export interface ShortcutContext {
@@ -103,12 +113,14 @@ export function normalizeKeyInput(raw: string | Buffer): KeyDescriptor {
   if (input === "\u001B[B" || input === "\u001BOB") {
     return { kind: "arrow", direction: "down" };
   }
+  if (input === "\u001B[C" || input === "\u001B[6~") return { kind: "page", delta: 1 };
+  if (input === "\u001B[D" || input === "\u001B[5~") return { kind: "page", delta: -1 };
 
   if (input === "\u001B") {
     return { kind: "escape" };
   }
 
-  if (input === "\r" || input === "\n") {
+  if (input === "\r" || input === "\n" || input === "\r\n") {
     return { kind: "enter" };
   }
 
@@ -124,12 +136,74 @@ export function normalizeKeyInput(raw: string | Buffer): KeyDescriptor {
   if (input === "\u001E") {
     return { kind: "control", key: "." };
   }
+  if (input === "\x03") return { kind: "control", key: "c" };
 
   if (isPrintableText(input)) {
     return { kind: "text", text: input };
   }
 
   return { kind: "unknown" };
+}
+
+const pasteStart = "\x1b[200~";
+const pasteEnd = "\x1b[201~";
+const escapePrefix = ["\x1b[", "\x1bO", "\x1b[5", "\x1b[6", pasteStart];
+
+/** 每个 stdin 实例独享解码状态。粘贴是一个草稿片段，绝不能展开成按键。 */
+export function createKeyDecoder(emit: (key: KeyDescriptor) => void) {
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  let skipLF = false;
+  let escapeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function paste(text: string) {
+    const value = stripVTControlCharacters(text.replace(/\r\n?/gu, "\n")).replace(
+      /(?![\n\t])\p{Cc}/gu,
+      "",
+    );
+    if (value) emit({ kind: "paste", text: value });
+  }
+
+  function write(data: string | Buffer) {
+    let chunk = Buffer.isBuffer(data) ? decoder.write(data) : data;
+    if (!chunk) return;
+    clearTimeout(escapeTimer);
+    if (skipLF && chunk.startsWith("\n")) chunk = chunk.slice(1);
+    skipLF = false;
+    pending += chunk;
+    if (!pending) return;
+
+    if (pending.startsWith(pasteStart)) {
+      const end = pending.indexOf(pasteEnd, pasteStart.length);
+      if (end < 0) return;
+      // 同一块内的尾随回车和文本也只进草稿，避免粘贴伪造结束符触发批准。
+      const text = pending.slice(pasteStart.length, end) + pending.slice(end + pasteEnd.length);
+      pending = "";
+      paste(text);
+      return;
+    }
+
+    if (pending === "\x1b") {
+      // 区分独立 Esc 和跨块方向键。其余已确定为序列的前缀可直接等下一块。
+      escapeTimer = setTimeout(() => {
+        pending = "";
+        emit({ kind: "escape" });
+      }, 35);
+      return;
+    }
+    if (escapePrefix.some((prefix) => prefix.startsWith(pending))) return;
+
+    const raw = pending;
+    pending = "";
+    skipLF = raw.endsWith("\r");
+    if (/[\r\n]/u.test(raw) && !/^(?:\r\n?|\n)$/u.test(raw)) {
+      paste(raw);
+      return;
+    }
+    emit(normalizeKeyInput(raw));
+  }
+
+  return { write, dispose: () => clearTimeout(escapeTimer) };
 }
 
 /**
@@ -209,6 +283,7 @@ export function dispatchShortcut(key: KeyDescriptor, context: ShortcutContext): 
       return NOOP;
 
     case "text":
+    case "paste":
       return { type: "insert-char", text: key.text };
 
     default:
@@ -243,7 +318,7 @@ function dispatchPaletteShortcut(key: KeyDescriptor, context: ShortcutContext): 
       const currentQuery = context.paletteQuery ?? "";
       if (currentQuery.length > 0) {
         // 在查询模式下，backspace 删除查询字符而不是 composer 草稿
-        return { type: "palette-query", query: currentQuery.slice(0, -1) };
+        return { type: "palette-query", query: dropLastGrapheme(currentQuery) };
       }
       // 查询空时 backspace 关闭面板（类似 composer 中清空的行为）
       return { type: "palette-close" };

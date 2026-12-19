@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import type { CostSnapshot } from "../llm/cost-tracker.js";
 import type { SessionState, SessionSummary } from "../types/session.js";
+import { redact, redactText } from "../utils/redact.js";
 import type { UsageSnapshot } from "./usage.js";
 
 type CreateSessionStateInput = {
@@ -62,7 +64,7 @@ function compactText(text: string): string {
 }
 
 function limitText(text: string, maxLength: number): string {
-  const normalized = compactText(text);
+  const normalized = compactText(redactText(text));
   if (normalized.length <= maxLength) {
     return normalized;
   }
@@ -86,7 +88,7 @@ function getLatestMessagePreview(
 
 export function deriveSessionTitle(state: SessionState): string {
   if (state.title.trim()) {
-    return state.title.trim();
+    return redactText(state.title).trim();
   }
 
   const firstUserMessage = getFirstUserMessage(state);
@@ -109,7 +111,7 @@ export function createSessionState(input: CreateSessionStateInput): SessionState
     createdAt: now,
     updatedAt: now,
     lastActiveAt: now,
-    title: input.title?.trim() || DEFAULT_SESSION_TITLE,
+    title: redactText(input.title ?? "").trim() || DEFAULT_SESSION_TITLE,
     parentSessionId: input.parentSessionId,
   };
 }
@@ -117,6 +119,7 @@ export function createSessionState(input: CreateSessionStateInput): SessionState
 export function createSessionSummary(state: SessionState): SessionSummary {
   return {
     id: state.sessionId,
+    lastRun: redact(state.lastRun),
     kind: state.kind,
     title: deriveSessionTitle(state),
     workspaceKey: state.workspaceKey,
@@ -136,13 +139,23 @@ export function createSessionSummary(state: SessionState): SessionSummary {
 
 export function forkSessionState(parent: SessionState, input: ForkSessionStateInput): SessionState {
   const now = input.now ?? nowIso();
-
+  const pendingPlan = redact(parent.pendingPlan);
+  if (pendingPlan?.planId) {
+    pendingPlan.planId = randomUUID();
+    pendingPlan.taskId = randomUUID();
+    for (const step of pendingPlan.steps) {
+      step.stepId = randomUUID();
+      step.attempts = [];
+    }
+  }
   return {
     sessionId: input.sessionId,
     kind: parent.kind,
+    workspaceIdentity: parent.workspaceIdentity,
+    readOnly: parent.readOnly,
     mode: parent.mode,
-    messages: structuredClone(parent.messages),
-    pendingPlan: parent.pendingPlan ? structuredClone(parent.pendingPlan) : undefined,
+    messages: redact(parent.messages),
+    pendingPlan,
     usage: createEmptyUsage(),
     cost: createEmptyCost(),
     status: "idle",
@@ -151,7 +164,7 @@ export function forkSessionState(parent: SessionState, input: ForkSessionStateIn
     createdAt: now,
     updatedAt: now,
     lastActiveAt: now,
-    title: input.title?.trim() || deriveSessionTitle(parent),
+    title: redactText(input.title ?? "").trim() || deriveSessionTitle(parent),
     parentSessionId: parent.sessionId,
   };
 }

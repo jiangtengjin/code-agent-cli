@@ -1,3 +1,4 @@
+import {trustWorkspace,revokeTrust} from "../../src/permissions/trust.js";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -278,7 +279,7 @@ describe("runPrompt", () => {
     logSpy.mockRestore();
   });
 
-  it("starts and stops MCP servers around prompt execution", async () => {
+  it("never starts MCP servers from unattended prompts", async () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const { runPrompt } = await import("../../src/cli/chat.js");
     const mcpServers = {
@@ -293,27 +294,16 @@ describe("runPrompt", () => {
       "hello from prompt",
     );
 
-    const instance = mcpManagerMocks.instances[0];
-    expect(mcpManagerMocks.MCPServerManager).toHaveBeenCalledWith(
-      mcpServers,
-      expect.anything(),
-      expect.objectContaining({ onWarning: expect.any(Function) }),
-    );
-    expect(instance.startAll).toHaveBeenCalledTimes(1);
+    expect(mcpManagerMocks.MCPServerManager).not.toHaveBeenCalled();
     expect(providerMocks.chat).toHaveBeenCalledTimes(1);
-    expect(instance.stopAll).toHaveBeenCalledTimes(1);
-    expect(instance.startAll.mock.invocationCallOrder[0]).toBeLessThan(
-      providerMocks.chat.mock.invocationCallOrder[0],
-    );
-    expect(instance.stopAll.mock.invocationCallOrder[0]).toBeGreaterThan(
-      providerMocks.chat.mock.invocationCallOrder[0],
-    );
-
     logSpy.mockRestore();
   });
 });
 
 describe("startChat", () => {
+ let restoreTTY:Array<()=>void>=[];
+ function interactive(){restoreTTY=[process.stdin,process.stdout].map(stream=>{const desc=Object.getOwnPropertyDescriptor(stream,"isTTY");Object.defineProperty(stream,"isTTY",{value:true,configurable:true});return ()=>{if(desc)Object.defineProperty(stream,"isTTY",desc);else Reflect.deleteProperty(stream,"isTTY")}})}
+
   let tempDirs: string[] = [];
 
   beforeEach(() => {
@@ -322,10 +312,11 @@ describe("startChat", () => {
     mcpManagerMocks.setSummary({ servers: 0, tools: 0 });
     interactionBridgeMocks.instances.length = 0;
     readlineMocks.emitKeypressEvents.mockImplementation(() => undefined);
+    vi.spyOn(process,"on").mockImplementation(()=>process);
     vi.spyOn(process.stdin, "prependListener").mockImplementation(() => process.stdin);
     vi.spyOn(process.stdin, "removeListener").mockImplementation(() => process.stdin);
     spinnerMocks.spinner.text = "";
-    providerMocks.chat.mockResolvedValue({ content: "mock reply", model: "test" });
+    providerMocks.chat.mockReset().mockResolvedValue({ content: "mock reply", model: "test" });
     mockRl.question.mockImplementation((_question: string, cb: (answer: string) => void) => {
       cb("n");
     });
@@ -336,6 +327,7 @@ describe("startChat", () => {
     for (const tempDir of tempDirs) {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
+    for(const restore of restoreTTY)restore();restoreTTY=[];process.exitCode=0;revokeTrust();
     vi.restoreAllMocks();
   });
 
@@ -345,7 +337,7 @@ describe("startChat", () => {
 
     await startChat({} as any);
 
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(process.exitCode).toBe(2);expect(exitSpy).not.toHaveBeenCalled();
     exitSpy.mockRestore();
   });
 
@@ -362,7 +354,7 @@ describe("startChat", () => {
     } as any);
 
     const instance = mcpManagerMocks.instances[0];
-    expect(instance.startAll).toHaveBeenCalledTimes(1);
+    expect(instance.startAll).not.toHaveBeenCalled();
     expect(instance.getSummary).toHaveBeenCalledTimes(1);
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("deepseek/test"));
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("MCP: 2 servers / 5 tools"));
@@ -408,7 +400,7 @@ describe("startChat", () => {
 
     expect(mcpManagerMocks.instances[0].stopAll).toHaveBeenCalledTimes(1);
     expect(mockRl.close).not.toHaveBeenCalled();
-    expect(exitSpy).toHaveBeenCalledWith(0);
+    expect(process.exitCode).toBe(0);expect(exitSpy).not.toHaveBeenCalled();
 
     logSpy.mockRestore();
     exitSpy.mockRestore();
@@ -437,10 +429,8 @@ describe("startChat", () => {
 
     const instance = mcpManagerMocks.instances[0];
     expect(instance.stopAll).toHaveBeenCalledTimes(1);
-    expect(instance.stopAll.mock.invocationCallOrder[0]).toBeLessThan(
-      exitSpy.mock.invocationCallOrder[0],
-    );
-    expect(exitSpy).toHaveBeenCalledWith(0);
+
+    expect(process.exitCode).toBe(0);expect(exitSpy).not.toHaveBeenCalled();
     expect(mockRl.close).toHaveBeenCalledTimes(1);
 
     logSpy.mockRestore();
@@ -465,12 +455,10 @@ describe("startChat", () => {
     ).rejects.toThrow("keypress setup failed");
 
     const instance = mcpManagerMocks.instances[0];
-    expect(instance.startAll).toHaveBeenCalledTimes(1);
+    expect(instance.startAll).not.toHaveBeenCalled();
     expect(instance.stopAll).toHaveBeenCalledTimes(1);
     expect(mockRl.close).toHaveBeenCalledTimes(1);
-    expect(instance.stopAll.mock.invocationCallOrder[0]).toBeGreaterThan(
-      instance.startAll.mock.invocationCallOrder[0],
-    );
+
 
     logSpy.mockRestore();
   });
@@ -717,10 +705,12 @@ describe("startChat", () => {
   });
 
   it("emits approval events when a risky tool requires confirmation", async () => {
+    interactive();
+    trustWorkspace(process.cwd());
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "code-agent-approval-events-"));
     tempDirs.push(tempDir);
-    const filePath = path.join(tempDir, "declined.txt");
+    const filePath = "declined.txt";
     const { startChat } = await import("../../src/cli/chat.js");
 
     providerMocks.chat
@@ -749,29 +739,24 @@ describe("startChat", () => {
       model: { provider: "deepseek", model: "test", apiKey: "sk-test" },
     } as any);
 
-    await callbacks.line("try editing a file");
-
-    const bridge = interactionBridgeMocks.instances[0];
-    expect(bridge.approvalRequested).toHaveBeenCalledWith(
-      expect.objectContaining({
-        toolCall: expect.objectContaining({ id: "call-1", name: "write_file" }),
-        risk: "high",
-      }),
-    );
-    expect(bridge.approvalResolved).toHaveBeenCalledWith("call-1", "rejected");
-    expect(bridge.toolStarted).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "call-1", name: "write_file" }),
-      true,
-    );
-    expect(bridge.toolFinished).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "call-1", name: "write_file" }),
-      expect.objectContaining({ success: false, error: "User cancelled" }),
-    );
-
+    const bridge=interactionBridgeMocks.instances[0];
+    const task=callbacks.line("try editing a file");
+    try{
+      await vi.waitFor(()=>expect(bridge.approvalRequested).toHaveBeenCalledOnce());
+      const view=bridge.approvalRequested.mock.calls[0][0];
+      expect(view.id).not.toBe("call-1");
+      expect(view.diff).toContain("declined.txt");
+      await callbacks.line("/reject "+view.id);
+      await task;
+      expect(bridge.approvalResolved).toHaveBeenCalledWith(view.id,"rejected");
+      expect(bridge.toolStarted).not.toHaveBeenCalled();
+      expect(bridge.toolFinished).toHaveBeenCalledWith(expect.objectContaining({name:"write_file"}),expect.objectContaining({success:false,code:"USER_REJECTED"}));
+      expect(providerMocks.chat).toHaveBeenCalledTimes(1);
+    }finally{await Promise.resolve();await callbacks.close("")}
     logSpy.mockRestore();
   });
 
-  it("restores a matching session across workspaces when resumeAll is enabled", async () => {
+  it("does not execute a foreign workspace session opened with resumeAll", async () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     providerMocks.chat.mockResolvedValueOnce({ content: "Cross workspace reply", model: "test" });
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "code-agent-session-resume-all-"));
@@ -829,16 +814,8 @@ describe("startChat", () => {
     );
 
     await callbacks.line("continue cross workspace");
-
-    expect(providerMocks.chat).toHaveBeenCalledWith(
-      expect.objectContaining({
-        messages: [
-          { role: "user", content: "workspace b context" },
-          { role: "user", content: "continue cross workspace" },
-        ],
-      }),
-    );
-
+    expect(providerMocks.chat).not.toHaveBeenCalled();
+    expect((await store.loadSession(state.sessionId))?.messages).toEqual(state.messages);
     logSpy.mockRestore();
   });
 
@@ -1541,7 +1518,7 @@ describe("startChat", () => {
     logSpy.mockRestore();
   });
 
-  it("skips tool confirmation when yolo is enabled", async () => {
+  it("does not allow yolo to bypass write protection", async () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "code-agent-yolo-"));
     tempDirs.push(tempDir);
@@ -1574,7 +1551,8 @@ describe("startChat", () => {
 
     await lineCallbacks[0]("create a file");
 
-    await expect(fs.readFile(filePath, "utf-8")).resolves.toBe("created by yolo");
+    await expect(fs.readFile(filePath, "utf-8")).rejects.toMatchObject({code:"ENOENT"});
+    expect(providerMocks.chat).toHaveBeenCalledTimes(1);
     expect(mockRl.question).not.toHaveBeenCalled();
 
     logSpy.mockRestore();
@@ -1716,7 +1694,7 @@ describe("startChat", () => {
     providerMocks.chat.mockResolvedValue({
       content: "",
       model: "test",
-      toolCalls: [{ id: "call-1", name: "missing_tool", args: {} }],
+      toolCalls: [{ id: "call-1", name: "read_file", args: {path:"package.json"} }],
     });
     const { startChat } = await import("../../src/cli/chat.js");
 
@@ -1730,6 +1708,7 @@ describe("startChat", () => {
       mode: "auto",
     } as any);
 
+    trustWorkspace(process.cwd());
     await lineCallbacks[0]("run autonomously");
 
     expect(providerMocks.chat).toHaveBeenCalledTimes(25);
@@ -1739,6 +1718,7 @@ describe("startChat", () => {
   });
 
   it("creates a plan in plan mode and waits for approval", async () => {
+    interactive();
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     providerMocks.chat.mockResolvedValueOnce({
       content: JSON.stringify({
@@ -1775,6 +1755,7 @@ describe("startChat", () => {
   });
 
   it("executes an approved plan after the user confirms", async () => {
+    interactive();
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     providerMocks.chat
       .mockResolvedValueOnce({
@@ -1838,7 +1819,7 @@ describe("startChat", () => {
     exitSpy.mockRestore();
   });
 
-  it("tracks cost for plan generation and approved steps in yolo prompt mode", async () => {
+  it("tracks only plan generation cost without implicit approval", async () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const { CostTracker } = await import("../../src/llm/cost-tracker.js");
     const recordSpy = vi.spyOn(CostTracker.prototype, "record");
@@ -1870,22 +1851,19 @@ describe("startChat", () => {
       "add jwt auth",
     );
 
-    expect(recordSpy).toHaveBeenCalledTimes(2);
+    expect(recordSpy).toHaveBeenCalledTimes(1);
     expect(recordSpy).toHaveBeenNthCalledWith(1, "deepseek-v4-flash", {
       promptTokens: 10,
       completionTokens: 20,
       totalTokens: 30,
     });
-    expect(recordSpy).toHaveBeenNthCalledWith(2, "deepseek-v4-pro", {
-      promptTokens: 30,
-      completionTokens: 10,
-      totalTokens: 40,
-    });
+    expect(providerMocks.chat).toHaveBeenCalledTimes(1);
 
     logSpy.mockRestore();
   });
 
   it("clears pending plan state when /clear is issued", async () => {
+    interactive();
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     providerMocks.chat
       .mockResolvedValueOnce({
@@ -1985,8 +1963,7 @@ describe("startChat", () => {
     } as any);
 
     const linePromise = callbacks.line("long running task");
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(providerMocks.chat).toHaveBeenCalledTimes(1);
+    await vi.waitFor(()=>expect(providerMocks.chat).toHaveBeenCalledTimes(1),{timeout:4000});
 
     const keypressListener = (process.stdin.prependListener as any).mock.calls.find(
       ([eventName]: [string]) => eventName === "keypress",
@@ -2003,7 +1980,7 @@ describe("startChat", () => {
       status: "interrupted",
       messages: [{ role: "user", content: "long running task" }],
     });
-    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("当前执行已中断"));
+    expect(restored?.lastRun?.outcome).toMatchObject({kind:"cancelled",code:"INTERRUPTED"});
 
     logSpy.mockRestore();
   });
@@ -2111,15 +2088,8 @@ describe("startChat", () => {
     expect(bridge.messageAdded.mock.calls.map(([message]) => message.role)).toEqual(
       expect.arrayContaining(["user", "assistant", "tool"]),
     );
-    expect(bridge.toolStarted).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "call-1", name: "write_file" }),
-      true,
-    );
-    expect(bridge.toolFinished).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "call-1", name: "write_file" }),
-      expect.objectContaining({ success: true }),
-    );
-
+    expect(bridge.toolStarted).not.toHaveBeenCalled();
+    expect(bridge.toolFinished).toHaveBeenCalledWith(expect.objectContaining({name:"write_file"}),expect.objectContaining({success:false,code:"POLICY_DENIED"}));
     logSpy.mockRestore();
   });
 });

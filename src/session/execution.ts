@@ -1,7 +1,10 @@
+import { type RunOutcome, asFailure, failure } from "../core/result.js";
+import { executeToolCalls, validateBatch } from "../core/tool-dispatch.js";
+import type { ChatParams, LLMProvider } from "../llm/provider.js";
 import type { ModeRunResult, RunContext } from "../modes/handler.js";
-import type { ToolRegistry } from "../tools/registry.js";
+import { evaluateTool } from "../permissions/policy.js";
+import { buildSystemPrompt } from "../rules/index.js";
 import type { LLMMessage, LLMToolCall } from "../types/provider.js";
-import type { ToolResult } from "../types/tool.js";
 import { formatDuration } from "../utils/format.js";
 
 export type TaskTimingStats = {
@@ -67,120 +70,107 @@ async function persistMessages(context: RunContext): Promise<void> {
   await context.onMessagesChanged?.([...context.messages]);
 }
 
-async function executeOneToolCall(
-  toolCall: LLMToolCall,
-  toolRegistry: ToolRegistry,
-  context: RunContext,
-): Promise<ToolResult> {
-  context.timing.toolCalls++;
-  const tool = toolRegistry.get(toolCall.name);
-
-  if (!tool) {
-    const result = { success: false, error: `Unknown tool: ${toolCall.name}` };
-    context.output?.onToolResult?.(toolCall, result, 0);
-    return result;
-  }
-
-  context.output?.onToolStart?.(toolCall);
-
-  if (tool.requiresConfirm && !context.skipConfirm) {
-    const confirmed = await context.confirmToolCall(toolCall);
-    if (!confirmed) {
-      const result = { success: false, error: "User cancelled" };
-      context.output?.onToolResult?.(toolCall, result, 0);
-      return result;
-    }
-  }
-
-  const toolStartedAt = nowMs();
-  let elapsedMs = 0;
+// 屏蔽不响应 AbortSignal 的提供方。给已经返回的用量一个事件循环的结算机会。
+export async function requestModel(provider: LLMProvider, params: ChatParams) {
+  const { signal } = params;
+  if (!signal) return provider.chat(params);
+  signal.throwIfAborted();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
+  const stopped = new Promise<never>((_, reject) => {
+    cancel = () => {
+      timer = setTimeout(() => reject(signal.reason), 0);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+  });
   try {
-    const result = await tool.execute(toolCall.args);
-    elapsedMs = elapsedSince(toolStartedAt);
-    context.output?.onToolResult?.(toolCall, result, elapsedMs);
-    return result;
-  } catch (error) {
-    elapsedMs = elapsedSince(toolStartedAt);
-    const message = error instanceof Error ? error.message : String(error);
-    const result = { success: false, error: message };
-    context.output?.onToolResult?.(toolCall, result, elapsedMs);
-    return result;
+    return await Promise.race([provider.chat(params), stopped]);
   } finally {
-    context.timing.toolMs += elapsedMs;
+    if (cancel) signal.removeEventListener("abort", cancel);
+    clearTimeout(timer);
   }
 }
 
-export async function executeToolCalls(
-  toolCalls: LLMToolCall[],
-  context: RunContext,
-): Promise<void> {
-  for (const toolCall of toolCalls) {
-    const result = await executeOneToolCall(toolCall, context.toolRegistry, context);
-    context.messages.push({
-      role: "tool",
-      toolCallId: toolCall.id,
-      toolName: toolCall.name,
-      content: JSON.stringify(result),
-    });
-    await persistMessages(context);
-  }
-}
-
+export { executeToolCalls };
 export async function runExecutionLoop(
   input: string,
   context: RunContext,
   maxIterations: number,
 ): Promise<ModeRunResult> {
-  context.messages.push({ role: "user", content: input });
-  await persistMessages(context);
-
-  let assistantContent: string | undefined;
-  let iteration = 0;
-
-  while (iteration < maxIterations) {
-    iteration++;
-    context.timing.iterations = iteration;
-    context.output?.onIteration?.(iteration);
-
-    const thinkingStartedAt = nowMs();
-    const response = await context.provider
-      .chat({
+  let iterations = 0;
+  let stage: "STATE_ERROR" | "MODEL_ERROR" = "STATE_ERROR";
+  const signal = context.abortSignal;
+  const end = (outcome: RunOutcome): ModeRunResult => ({
+    outcome,
+    iterations,
+    reachedLimit: "code" in outcome && outcome.code === "ITERATION_LIMIT",
+    assistantContent: outcome.kind === "completed" ? outcome.answer : undefined,
+  });
+  try {
+    signal?.throwIfAborted();
+    context.messages.push({ role: "user", content: input });
+    await persistMessages(context);
+    while (iterations < maxIterations) {
+      signal?.throwIfAborted();
+      iterations++;
+      context.timing.iterations++;
+      context.output?.onIteration?.(iterations);
+      stage = "MODEL_ERROR";
+      const at = nowMs();
+      const response = await requestModel(context.provider, {
         messages: [...context.messages],
-        systemPrompt: context.systemPrompt ?? context.config.systemPrompt,
-        tools: context.toolRegistry.getToolDefinitions(),
-        signal: context.abortSignal,
-      })
-      .finally(() => {
-        context.timing.thinkingMs += elapsedSince(thinkingStartedAt);
+        systemPrompt: buildSystemPrompt(context),
+        tools: context.toolRegistry.getToolDefinitions().filter(
+          (tool) =>
+            !context.managed ||
+            evaluateTool(tool.name, {
+              mode: context.mode,
+              child: !!context.agentId,
+              cwd: context.cwd,
+            }) !== "deny",
+        ),
+        signal,
+      }).finally(() => {
+        context.timing.thinkingMs += elapsedSince(at);
       });
-
-    context.usageTracker.record(response.usage);
-    const costWarning = context.costTracker?.record(response.model, response.usage);
-    if (response.usage) {
-      context.output?.onTokenUsage?.(response.usage);
-    }
-    if (costWarning) {
-      context.output?.onWarning?.(costWarning);
-    }
-
-    if (response.toolCalls && response.toolCalls.length > 0) {
-      context.messages.push(assistantToolCallMessage(response.content, response.toolCalls));
-      await persistMessages(context);
-      await executeToolCalls(response.toolCalls, context);
-      continue;
-    }
-
-    if (response.content) {
-      assistantContent = response.content;
+      context.usageTracker.record(response.usage);
+      const warning = context.costTracker?.record(response.model, response.usage);
+      if (response.usage) context.output?.onTokenUsage?.(response.usage);
+      if (warning) context.output?.onWarning?.(warning);
+      signal?.throwIfAborted();
+      const calls = response.toolCalls ?? [];
+      if (
+        !Array.isArray(calls) ||
+        !validateBatch(calls, context) ||
+        (!calls.length && !response.content?.trim())
+      ) {
+        return end(failure("INVALID_RESPONSE", "模型回复为空或工具调用格式错误"));
+      }
+      stage = "STATE_ERROR";
+      if (calls.length) {
+        context.messages.push(assistantToolCallMessage(response.content, calls));
+        await persistMessages(context);
+        const stop = await executeToolCalls(calls, context);
+        if (stop) return end(stop);
+        continue;
+      }
+      if (context.requiredRules?.size)
+        return end(
+          failure(
+            "POLICY_DENIED",
+            `RULES_REQUIRED · 需按规则重新提议 ${[...context.requiredRules].join(", ")}`,
+          ),
+        );
       context.messages.push({ role: "assistant", content: response.content });
       await persistMessages(context);
+      signal?.throwIfAborted();
       context.output?.onAssistantMessage?.(response.content);
+      return end({ kind: "completed", answer: response.content });
     }
-
-    return { iterations: iteration, reachedLimit: false, assistantContent };
+    const warning = "Reached max execution steps; the task may be incomplete.";
+    context.output?.onWarning?.(warning);
+    return end(failure("ITERATION_LIMIT", warning));
+  } catch (error) {
+    return end(asFailure(error, stage, signal));
   }
-
-  const warning = "Reached max execution steps; the task may be incomplete.";
-  context.output?.onWarning?.(warning);
-  return { iterations: iteration, reachedLimit: true, assistantContent };
 }

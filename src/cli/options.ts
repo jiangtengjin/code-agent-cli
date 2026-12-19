@@ -20,6 +20,8 @@ export function parseCLIOptions(raw: Record<string, unknown>): CLIOptions {
     (raw.noAltScreen as boolean | undefined) ?? (raw.altScreen === false ? true : undefined);
 
   return {
+    verify: raw.verify as string | undefined,
+    trustWorkspace: raw.trustWorkspace as string | undefined,
     prompt: raw.prompt as string | undefined,
     continue: raw.continue as boolean | undefined,
     plainUi: raw.plainUi as boolean | undefined,

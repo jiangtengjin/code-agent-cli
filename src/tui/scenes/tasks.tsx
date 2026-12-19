@@ -43,7 +43,9 @@ export function TasksScene({ summary }: TasksSceneProps) {
       </Text>
       <Text dimColor>
         Running: {summary.counts.running} | Awaiting approval: {summary.counts.awaiting_approval} |
-        Pending: {summary.counts.pending} | Failed: {summary.counts.failed}
+        Pending: {summary.counts.pending} | Failed: {summary.counts.failed} | Blocked:{" "}
+        {summary.counts.blocked} | Incomplete: {summary.counts.incomplete} | Cancelled:{" "}
+        {summary.counts.cancelled}
       </Text>
       <Text dimColor>Focused task: {summary.focusedTaskId ?? "none"}</Text>
       {renderTaskSection("Active", summary.active, "No active tasks")}

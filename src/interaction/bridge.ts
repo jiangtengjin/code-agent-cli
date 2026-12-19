@@ -49,6 +49,16 @@ export class InteractionEventBridge {
     );
   }
 
+  toolPrepared(toolCall: ToolCall) {
+    return this.sink.emit(
+      createInteractionEvent("tool.prepared", { ...this.scope, toolCall }, this.now()),
+    );
+  }
+  warning(message: string) {
+    return this.sink.emit(
+      createInteractionEvent("run.warning", { ...this.scope, message }, this.now()),
+    );
+  }
   toolStarted(toolCall: ToolCall, requiresApproval: boolean) {
     return this.sink.emit(
       createInteractionEvent(

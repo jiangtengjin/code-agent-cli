@@ -752,3 +752,22 @@ describe("reduceShellState 的 agent 归属", () => {
     expect(after.approvals.items).toHaveLength(1);
   });
 });
+
+it("同一序号只接收一次，旧轮次和其他会话的迟到事件不覆盖本轮提示", () => {
+  const base = { ownerSessionId: "S", createdAt: "2026-01-01", runId: "R" };
+  const start: InteractionEvent = {
+    ...base,
+    type: "task.updated",
+    seq: 1,
+    task: { id: "T", title: "修复", status: "running" },
+  };
+  const warning: InteractionEvent = { ...base, type: "run.warning", seq: 2, message: "未计价" };
+  const state = reduceEvents([
+    start,
+    warning,
+    { ...warning, message: "重复" },
+    { ...warning, seq: 3, runId: "旧", message: "迟到" },
+  ]);
+  expect(state.lastWarning).toBe("未计价");
+  expect(state.lastSeq).toBe(2);
+});

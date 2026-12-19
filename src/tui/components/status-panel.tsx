@@ -25,6 +25,8 @@ export function StatusPanel({ summary }: StatusPanelProps) {
     summary.taskCounts.running > 0 ? `${summary.taskCounts.running} 运行中` : undefined,
     summary.taskCounts.pending > 0 ? `${summary.taskCounts.pending} 排队` : undefined,
     summary.taskCounts.failed > 0 ? `${summary.taskCounts.failed} 失败` : undefined,
+    summary.taskCounts.blocked > 0 ? `${summary.taskCounts.blocked} 已阻断` : undefined,
+    summary.taskCounts.incomplete > 0 ? `${summary.taskCounts.incomplete} 未完成` : undefined,
     summary.reviewFindingCount > 0 ? `${summary.reviewFindingCount} review 问题` : undefined,
   ].filter(Boolean);
 
@@ -39,6 +41,7 @@ export function StatusPanel({ summary }: StatusPanelProps) {
         {renderRow("状态", summary.sessionStatus ?? "idle")}
         {renderRow("模式", summary.mode ?? "normal")}
         {renderRow("模型", summary.modelName)}
+        {summary.trust ? renderRow("信任", summary.trust) : null}
         {renderRow("工作区", summary.workspacePath || "n/a")}
         {renderRow("消息 / 轮次", `${summary.messageCount} / ${summary.turnCount}`)}
         {summary.lastResumeSessionId ? renderRow("已恢复自", summary.lastResumeSessionId) : null}

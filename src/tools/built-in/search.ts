@@ -1,5 +1,8 @@
 import * as fs from "node:fs/promises";
-import { glob } from "glob";
+import { relative } from "node:path";
+import { setImmediate as yieldToInput } from "node:timers/promises";
+import micromatch from "micromatch";
+import { WorkspaceFS, verifyPattern } from "../../sandbox/workspace.js";
 import type { ToolDefinition } from "../../types/tool.js";
 import { grepNative } from "../../utils/grep.js";
 
@@ -30,15 +33,26 @@ export const globSearchTool: ToolDefinition = {
     required: ["pattern"],
   },
   requiresConfirm: false,
-  async execute(args) {
+  async execute(args, context) {
     const { pattern, path: searchPath = ".", ignore = [] } = args as unknown as GlobSearchArgs;
 
     try {
-      const files = await glob(pattern, {
-        cwd: searchPath,
-        ignore: ["node_modules", ".git", ...ignore],
-        absolute: true,
-      });
+      const workspace = new WorkspaceFS(context?.cwd);
+      const cwd = workspace.check(searchPath);
+      for (const item of [pattern, ...ignore]) verifyPattern(item);
+      const match = micromatch.matcher(pattern, { ignore, nonegate: true });
+      const files: string[] = [];
+      let visited = 0;
+      for (const file of workspace.files(cwd, context?.signal)) {
+        if (++visited % 32 === 0) await yieldToInput();
+        if (!match(relative(cwd, file).replaceAll("\\", "/"))) continue;
+        try {
+          workspace.read(file);
+        } catch {
+          continue;
+        }
+        files.push(file);
+      }
 
       return {
         success: true,
@@ -47,6 +61,7 @@ export const globSearchTool: ToolDefinition = {
     } catch (error) {
       return {
         success: false,
+        code: (error as { code?: string }).code,
         error: `搜索失败: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
@@ -68,7 +83,7 @@ export const grepSearchTool: ToolDefinition = {
     required: ["pattern"],
   },
   requiresConfirm: false,
-  async execute(args) {
+  async execute(args, context) {
     const {
       pattern,
       path: searchPath = ".",
@@ -79,24 +94,23 @@ export const grepSearchTool: ToolDefinition = {
 
     try {
       try {
-        const stat = await fs.stat(searchPath);
+        const stat = await fs.stat(new WorkspaceFS(context?.cwd).check(searchPath));
         if (!stat.isDirectory()) {
-          return { success: false, error: `搜索路径不是目录: ${searchPath}` };
+          return { success: false, error: "搜索路径不是目录" };
         }
-      } catch {
-        return { success: false, error: `搜索路径不存在: ${searchPath}` };
-      }
-
-      let extensions: string[] | undefined;
-      if (include) {
-        const dotIdx = include.lastIndexOf(".");
-        const ext = dotIdx >= 0 ? include.slice(dotIdx) : include;
-        extensions = [ext];
+      } catch (error) {
+        return {
+          success: false,
+          code: (error as { code?: string }).code,
+          error: "搜索路径不存在或被拒绝",
+        };
       }
 
       const { results, error: grepError } = await grepNative(pattern, {
         cwd: searchPath,
-        extensions,
+        launchDirectory: context?.cwd,
+        include,
+        signal: context?.signal,
         ignoreCase,
         maxResults,
       });
@@ -112,6 +126,7 @@ export const grepSearchTool: ToolDefinition = {
     } catch (error) {
       return {
         success: false,
+        code: (error as { code?: string }).code,
         error: `搜索失败: ${error instanceof Error ? error.message : String(error)}`,
       };
     }

@@ -1,0 +1,51 @@
+name: Phase 4 isolated validation
+on:
+  push:
+    branches: [codex/phase4-validation]
+permissions:
+  contents: read
+jobs:
+  validation:
+    if: github.event.created && github.run_attempt == '1'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.18.0'
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -eu
+          npm install --global pnpm@10.13.1 --ignore-scripts --no-fund --no-audit
+          node -e "const fs=require('node:fs'), p='pnpm-lock.yaml';fs.writeFileSync(p,fs.readFileSync(p,'utf8').replace(/, tarball: https:\/\/registry\.npmmirror\.com\/[^}]+/g,''))"
+          pnpm install --frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org/
+          pnpm build
+          node dist/index.js --help
+      - name: CLI restart and wizard
+        run: pnpm exec vitest run tests/integration/reliability/restart.test.ts -t "R07|R16" --reporter=verbose
+      - name: Linux ENOSPC on dedicated 1 MiB volume
+        if: runner.os == 'Linux' && !cancelled()
+        shell: bash
+        run: |
+          set -eu
+          disk="$(mktemp -d "$RUNNER_TEMP/phase4.XXXXXX")"
+          sudo mount -t tmpfs -o "size=1m,mode=0700,uid=$(id -u),nodev,nosuid,noexec" tmpfs "$disk"
+          trap 'sudo umount "$disk"' EXIT
+          PHASE4_SMALL_TMPFS="$disk" pnpm exec vitest run tests/integration/reliability/restart.test.ts -t "tmpfs" --reporter=verbose
+      - name: Windows ConPTY keyboard at 40 and 80 columns
+        if: runner.os == 'Windows' && !cancelled()
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'pty-tools'
+          npm install --prefix $tools --ignore-scripts --no-fund --no-audit @lydell/node-pty@1.1.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PHASE4_PTY_MODULES = Join-Path $tools 'node_modules'
+          pnpm exec vitest run tests/integration/reliability/terminal.test.ts --reporter=verbose

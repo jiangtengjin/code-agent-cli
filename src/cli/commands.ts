@@ -1,3 +1,4 @@
+import { exitCode } from "../core/result.js";
 /**
  * CLI command definitions.
  */
@@ -135,16 +136,22 @@ export function createProgram(): Command {
     .option("--no-alt-screen", "禁用 alternate screen rendering")
     .option("-m, --mode <mode>", "指定对话模式")
     .option("--model <model>", "指定模型")
-    .option("--yolo", "自主模式，跳过用户确认")
+    .option("--trust-workspace <path>", "本次信任指定真实工作区绝对路径")
+    .option("--verify <command>", "任务成功后执行一次隔离验证")
+    .option("--yolo", "仅预授权显式指定的隔离验证命令")
     .option("--debug", "启用调试日志")
     .action(async function (this: Command, rawOptions: Record<string, unknown>) {
       const options = parseCLIOptions(rawOptions);
+      if (rawOptions.mode !== undefined && !options.mode) throw new Error("无效模式");
+      if (options.verify !== undefined && options.prompt === undefined)
+        throw new Error("--verify 需配合 --prompt 使用");
       await setDebugIfEnabled(options);
       const config = await resolveConfig(options);
       const { runPrompt } = await import("./chat.js");
 
-      if (options.prompt) {
-        await runPrompt(config, options.prompt);
+      if (options.prompt !== undefined) {
+        const run = await runPrompt(config, options.prompt, options);
+        if (run) process.exitCode = exitCode(run.outcome);
         return;
       }
 
@@ -162,19 +169,23 @@ export function createProgram(): Command {
 
   program
     .command("init")
-    .description("在当前项目初始化配置文件")
+    .description("初始化或重新配置模型")
     .action(async function (this: Command) {
       const options = getGlobalCLIOptions(this);
       await setDebugIfEnabled(options);
 
-      if (isInteractiveTerminal()) {
-        await resolveAndStartShell(options, {
-          initialScene: "settings",
-        });
-        return;
-      }
+      // init 应当始终走向导，不管配置存不存在——用户执行 init 的预期就是
+      // 想（重新）配置，而向导天然支持覆盖写配置文件，且比 TUI 命令行友好。
+      const completed = await setupWizard();
 
-      await setupWizard();
+      // 配完直接进对话，省掉「再敲一次命令」这一步。
+      //
+      // 只在交互式终端且向导确实写入了配置时才启动——非交互场景（CI、管道）
+      // 启动 TUI 会污染输出流；向导被取消时也不该硬塞一个对话界面。
+      // resolveAndStartShell 会重新读配置文件，因此能拿到刚写入的新配置。
+      if (completed && isInteractiveTerminal()) {
+        await resolveAndStartShell(options);
+      }
     });
 
   const configCmd = new Command("config").description("管理配置");

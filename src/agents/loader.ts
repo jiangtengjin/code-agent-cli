@@ -1,3 +1,5 @@
+import { resolveTrust } from "../permissions/trust.js";
+import { WorkspaceFS } from "../sandbox/workspace.js";
 /**
  * Markdown Agent 定义加载器
  *
@@ -195,12 +197,18 @@ export function parseAgentFile(
 }
 
 /** 读取单个目录下的全部 agent 定义。单文件失败不影响其余。 */
-function loadAgentsFromDir(dir: string, source: AgentSource): AgentDefinition[] {
+function loadAgentsFromDir(
+  dir: string,
+  source: AgentSource,
+  workspace?: WorkspaceFS,
+): AgentDefinition[] {
   if (!existsSync(dir)) return [];
 
   let entries: string[];
   try {
-    entries = readdirSync(dir).filter((entry) => entry.toLowerCase().endsWith(".md"));
+    entries = readdirSync(workspace?.check(dir, "agents") ?? dir).filter((entry) =>
+      entry.toLowerCase().endsWith(".md"),
+    );
   } catch (error) {
     warn(`读取 agent 目录失败 ${dir}: ${error instanceof Error ? error.message : String(error)}`);
     return [];
@@ -211,7 +219,13 @@ function loadAgentsFromDir(dir: string, source: AgentSource): AgentDefinition[] 
   for (const entry of entries.sort()) {
     const filePath = join(dir, entry);
     try {
-      const definition = parseAgentFile(filePath, readFileSync(filePath, "utf-8"), source);
+      const definition = parseAgentFile(
+        filePath,
+        workspace
+          ? workspace.read(filePath, "agents").toString("utf8")
+          : readFileSync(filePath, "utf-8"),
+        source,
+      );
       if (definition) {
         definitions.push(definition);
       }
@@ -237,7 +251,12 @@ export function loadAgentDefinitions(cwd: string): AgentDefinition[] {
     byName.set(definition.name, definition);
   }
 
-  for (const definition of loadAgentsFromDir(getProjectAgentsDir(cwd), "project")) {
+  if (!resolveTrust(cwd).trusted) return [...byName.values()];
+  for (const definition of loadAgentsFromDir(
+    getProjectAgentsDir(cwd),
+    "project",
+    new WorkspaceFS(cwd),
+  )) {
     byName.set(definition.name, definition);
   }
 

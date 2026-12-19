@@ -16,13 +16,20 @@ export interface ToolDefinition {
   /** 执行前是否需要用户确认（如写文件/删文件等危险操作） */
   requiresConfirm?: boolean;
   /** 实际执行函数 */
-  execute: (args: Record<string, unknown>) => Promise<ToolResult>;
+  execute: (
+    args: Record<string, unknown>,
+    context?: { signal: AbortSignal; cwd?: string; callId: string },
+  ) => Promise<ToolResult>;
 }
 
 /** 工具执行结果 */
 export interface ToolResult {
   /** 是否执行成功 */
   success: boolean;
+  code?: string;
+  status?: string;
+  effect?: "none" | "applied" | "unknown";
+  changeId?: string;
   /** 执行返回的数据 */
   data?: unknown;
   /** 错误信息 */

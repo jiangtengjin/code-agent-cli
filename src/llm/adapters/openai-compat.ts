@@ -1,4 +1,6 @@
 import type { LLMResponse } from "../../types/provider.js";
+import { redact, registerSecret } from "../../utils/redact.js";
+import { canonicalEndpoint } from "../endpoint.js";
 import type { ChatParams, LLMProvider } from "../provider.js";
 
 interface OpenAICompatConfig {
@@ -10,23 +12,28 @@ interface OpenAICompatConfig {
 export class OpenAICompatibleProvider implements LLMProvider {
   readonly name = "openai-compatible";
 
-  constructor(private config: OpenAICompatConfig) {}
+  private readonly config: OpenAICompatConfig;
+  constructor(config: OpenAICompatConfig) {
+    this.config = { ...config, baseUrl: canonicalEndpoint(config.baseUrl) };
+    registerSecret(config.apiKey);
+  }
 
   async chat(params: ChatParams): Promise<LLMResponse> {
     const response = await fetch(`${this.config.baseUrl}/chat/completions`, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${this.config.apiKey}`,
+        ...(this.config.apiKey ? { Authorization: `Bearer ${this.config.apiKey}` } : {}),
       },
       signal: params.signal,
       body: JSON.stringify({
         model: this.config.model,
         messages: [
           ...(params.systemPrompt
-            ? [{ role: "system" as const, content: params.systemPrompt }]
+            ? [{ role: "system" as const, content: redact(params.systemPrompt) }]
             : []),
-          ...params.messages.map((m) => {
+          ...redact(params.messages).map((m) => {
             const msg: Record<string, unknown> = {
               role: m.role,
               content: m.content,
@@ -56,17 +63,47 @@ export class OpenAICompatibleProvider implements LLMProvider {
     });
 
     if (!response.ok) {
-      const errorBody = await response.text().catch(() => "");
-      throw new Error(`API 请求失败 (${response.status}): ${errorBody}`);
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`API 请求失败 (HTTP ${response.status})`);
     }
 
-    const data = (await response.json()) as Record<string, unknown>;
-    return this.parseResponse(data);
+    try {
+      const data = (await response.json()) as Record<string, unknown>;
+      const parsed = this.parseResponse(data);
+      const ids = new Set<string>();
+      if (
+        typeof parsed.content !== "string" ||
+        (!parsed.content.trim() && !parsed.toolCalls?.length)
+      )
+        throw new Error();
+      for (const call of parsed.toolCalls ?? []) {
+        if (
+          typeof call.id !== "string" ||
+          !call.id.trim() ||
+          ids.has(call.id) ||
+          typeof call.name !== "string" ||
+          !call.name.trim() ||
+          !call.args ||
+          typeof call.args !== "object" ||
+          Array.isArray(call.args)
+        )
+          throw new Error();
+        ids.add(call.id);
+      }
+      return parsed;
+    } catch {
+      params.signal?.throwIfAborted();
+      throw Object.assign(new Error("模型响应为空、截断或工具调用格式错误"), {
+        code: "INVALID_RESPONSE",
+      });
+    }
   }
 
   private parseResponse(data: Record<string, unknown>): LLMResponse {
     const choices = data.choices as Array<Record<string, unknown>> | undefined;
     const choice = choices?.[0];
+    if (choice?.finish_reason && !["stop", "tool_calls"].includes(String(choice.finish_reason)))
+      throw new Error();
     const message = choice?.message as Record<string, unknown> | undefined;
 
     return {
