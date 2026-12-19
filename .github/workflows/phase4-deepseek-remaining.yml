@@ -1,0 +1,47 @@
+name: DeepSeek remaining acceptance
+on:
+  push:
+    branches: [codex/phase4-validation]
+    paths: [.github/workflows/phase4-deepseek-remaining.yml]
+permissions:
+  contents: read
+jobs:
+  remaining:
+    if: github.repository == 'jiangtengjin/code-agent-cli' && github.event.before == '23338dcdc913bd79a592b5418c644af1510fcb3f' && github.run_attempt == '1'
+    runs-on: windows-2022
+    timeout-minutes: 19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '20.18.0'
+      - name: Install locked dependencies and verify offline before using credentials
+        shell: bash
+        run: |
+          set -eu
+          npm install --global pnpm@10.13.1 --ignore-scripts --no-fund --no-audit
+          node -e "const fs=require('node:fs'), p='pnpm-lock.yaml';fs.writeFileSync(p,fs.readFileSync(p,'utf8').replace(/, tarball: https:\/\/registry\.npmmirror\.com\/[^}]+/g,''))"
+          pnpm install --frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org/
+          pnpm exec vitest run tests/integration/deepseek-child-case.test.ts tests/integration/deepseek-mcp-case.test.ts tests/integration/deepseek-remaining.test.ts tests/integration/reliability/transaction-restart.test.ts --maxWorkers=1 --reporter=verbose
+          pnpm exec tsc --noCheck --target es2022 --module esnext --moduleResolution bundler --rootDir . --outDir .live tests/integration/deepseek-remaining-live.ts
+          node --input-type=module -e 'import { checkRemaining } from "./.live/tests/integration/deepseek-remaining-live.js"; if ((await checkRemaining()).reason !== "MISSING_SECRET") process.exit(1)'
+      - name: Seven isolated checks with at most fifteen short requests
+        shell: bash
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          const key = process.env.DEEPSEEK_API_KEY;
+          delete process.env.DEEPSEEK_API_KEY;
+          try {
+            const { checkRemaining } = await import("./.live/tests/integration/deepseek-remaining-live.js");
+            const report = await checkRemaining(key);
+            console.log("REMAINING_RESULT", JSON.stringify(report));
+            if (!report.ok) process.exitCode = 1;
+          } catch {
+            console.log("REMAINING_RESULT", JSON.stringify({ok:false,reason:"RUNNER_ERROR"}));
+            process.exitCode = 1;
+          }
+          JS
