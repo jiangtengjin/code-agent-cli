@@ -41,7 +41,7 @@ export interface InteractiveShellResult {
 
 function renderTUIApp(props: TUIAppProps) {
   return render(React.createElement(TUIApp, props), {
-    exitOnCtrlC: true,
+    exitOnCtrlC: false,
   });
 }
 
@@ -83,20 +83,42 @@ export async function startInteractiveShell(
   const chatController = createChatController(config, {
     eventEmitter: interactionEventSource,
   });
-  await chatController.initialize({
-    initialScene: scene,
-    startOptions: options,
-  });
-  await Promise.resolve(
-    renderApp({
-      scene,
-      capabilities,
-      shellStore,
-      onSubmitTask: (input) => chatController.submitTask(input),
-      onExecuteCommand: (input) => chatController.executeCommand(input),
-    }),
-  );
-
+  let instance: { waitUntilExit?: () => Promise<void>; unmount?: () => void } | undefined;
+  let processing = false;
+  const interrupt = () => {
+    if (processing) return;
+    processing = true;
+    queueMicrotask(() => {
+      processing = false;
+    });
+    const action = chatController.interrupt?.();
+    if (action !== "cancel") {
+      if (action === "force") process.exitCode = 130;
+      instance?.unmount?.();
+    }
+  };
+  try {
+    await chatController.initialize({ initialScene: scene, startOptions: options });
+    process.on("SIGINT", interrupt);
+    instance = (await Promise.resolve(
+      renderApp({
+        scene,
+        capabilities,
+        shellStore,
+        onSubmitTask: (input) => chatController.submitTask(input),
+        onExecuteCommand: (input) => chatController.executeCommand(input),
+        onInterrupt: interrupt,
+      }),
+    )) as typeof instance;
+    await instance?.waitUntilExit?.();
+  } finally {
+    process.removeListener("SIGINT", interrupt);
+    try {
+      await chatController.dispose();
+    } finally {
+      shellStore.dispose();
+    }
+  }
   return {
     renderer: "ink",
     scene,

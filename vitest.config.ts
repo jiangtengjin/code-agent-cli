@@ -36,6 +36,9 @@ function loadDotEnv(): Record<string, string> {
 export default defineConfig({
   test: {
     globals: true,
+    // Windows 文件事务和进程隔离测试会并发启动编译器，避免占满处理器影响中断和审批超时。
+    minWorkers: 1,
+    maxWorkers: 3,
     include: ["tests/**/*.test.ts", "tests/**/*.test.tsx"],
     // 集成测试的凭据放在 .env（已 gitignore）
     env: loadDotEnv(),

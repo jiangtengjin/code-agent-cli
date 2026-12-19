@@ -1,9 +1,22 @@
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SessionEvent, SessionState, SessionSummary } from "../types/session.js";
-import { DEFAULT_SESSION_TITLE, createSessionState, createSessionSummary } from "./runtime.js";
+import { redact, redactText } from "../utils/redact.js";
+import { lock, recover, replay } from "./recovery.js";
+import { createSessionState, createSessionSummary } from "./runtime.js";
 
 type SessionMeta = {
+  mode?: SessionState["mode"];
+  title?: string;
   id: string;
   kind: SessionState["kind"];
   workspaceKey: string;
@@ -26,20 +39,18 @@ type FindSessionOptions = {
 };
 
 async function ensureDir(dirPath: string): Promise<void> {
-  await mkdir(dirPath, { recursive: true });
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
 }
 
 async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
   await ensureDir(dirname(filePath));
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tempPath, JSON.stringify(value, null, 2), "utf8");
-
-  try {
-    await rename(tempPath, filePath);
-  } catch {
-    await rm(filePath, { force: true });
-    await rename(tempPath, filePath);
-  }
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
+  await writeFile(tempPath, JSON.stringify(value, null, 2), {
+    flag: "wx",
+    mode: 0o600,
+    flush: true,
+  });
+  await rename(tempPath, filePath);
 }
 
 function sortSessionsDescending(summaries: SessionSummary[]): SessionSummary[] {
@@ -54,41 +65,162 @@ function sortSessionsDescending(summaries: SessionSummary[]): SessionSummary[] {
 export class SessionStore {
   constructor(private readonly rootPath: string) {}
 
-  async saveSession(state: SessionState): Promise<void> {
-    const summary = createSessionSummary(state);
-    const meta: SessionMeta = {
-      id: state.sessionId,
-      kind: state.kind,
-      workspaceKey: state.workspaceKey,
-      workspacePath: state.workspacePath,
-      createdAt: state.createdAt,
-      parentSessionId: state.parentSessionId,
-    };
+  private seq = new Map<string, number>();
 
-    await ensureDir(this.getSessionDir(state.sessionId));
-    await writeJsonAtomic(this.getMetaPath(state.sessionId), meta);
-    await writeJsonAtomic(this.getStatePath(state.sessionId), state);
-
-    const index = await this.loadIndex();
-    const nextIndex = sortSessionsDescending([
-      ...index.filter((item) => item.id !== state.sessionId),
-      summary,
-    ]);
-    await writeJsonAtomic(this.getIndexPath(), nextIndex);
+  async checkVersion(state: SessionState) {
+    const log = await this.readLog(state.sessionId);
+    if (log.damaged || (state.lastSeq !== undefined && state.lastSeq !== log.events.length))
+      throw new Error("会话已变化，请重新载入");
+    this.seq.delete(state.sessionId);
+  }
+  async acquire(id: string) {
+    await ensureDir(this.getSessionDir(id));
+    return lock(join(this.getSessionDir(id), "writer.lock"));
   }
 
-  async appendEvent(sessionId: string, event: SessionEvent): Promise<void> {
-    await ensureDir(this.getSessionDir(sessionId));
-    await appendFile(this.getTranscriptPath(sessionId), `${JSON.stringify(event)}\n`, "utf8");
-  }
-
-  async loadSession(sessionId: string): Promise<SessionState | undefined> {
-    try {
-      const content = await readFile(this.getStatePath(sessionId), "utf8");
-      return JSON.parse(content) as SessionState;
-    } catch {
-      return this.rebuildSessionFromArtifacts(sessionId);
+  private async readLog(id: string) {
+    const path = this.getTranscriptPath(id);
+    const content = await readFile(path, "utf8").catch((error) => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    const events: SessionEvent[] = [];
+    const lines = content.split("\n");
+    let tail: string | undefined;
+    let firstSequenced: number | undefined;
+    let damaged = false;
+    for (const [i, line] of lines.entries()) {
+      if (!line.trim()) continue;
+      try {
+        const event: SessionEvent = JSON.parse(line);
+        if ((event.seq !== undefined && event.seq !== events.length + 1) || !event.type) {
+          damaged = true;
+          break;
+        }
+        if (event.seq !== undefined) firstSequenced ??= events.length;
+        else if (firstSequenced !== undefined) {
+          damaged = true;
+          break;
+        }
+        event.seq = events.length + 1;
+        events.push(event);
+      } catch {
+        if (i === lines.length - 1) tail = line;
+        else damaged = true;
+        break;
+      }
     }
+    return { content, events, tail, damaged, firstSequenced: firstSequenced ?? events.length };
+  }
+
+  private async begin(id: string) {
+    const seq = this.seq.get(id);
+    if (seq !== undefined) return seq;
+    const { content, events, tail, damaged } = await this.readLog(id);
+    if (damaged) throw new Error("会话日志不连续，已限制为只读");
+    const previous = await this.snapshot(id);
+    if (previous?.schemaVersion && previous.schemaVersion > 2) throw new Error("较新版本会话只读");
+    const path = this.getTranscriptPath(id);
+    if (tail) {
+      // Truncated JSON may contain a partial credential with no recognizable boundary.
+      const evidence = JSON.stringify({ reason: "truncated", bytes: Buffer.byteLength(tail) });
+      await writeFile(`${path}.${randomUUID()}.partial`, evidence, {
+        mode: 0o600,
+        flag: "wx",
+        flush: true,
+      });
+      await truncate(path, Buffer.byteLength(content.slice(0, -tail.length)));
+    } else if (content && !content.endsWith("\n")) await appendFile(path, "\n");
+    if (previous && !previous.schemaVersion) {
+      const backup = redactText(await readFile(this.getStatePath(id), "utf8"));
+      if (JSON.parse(backup).sessionId !== id) throw new Error("旧会话备份校验失败");
+      await writeFile(join(this.getSessionDir(id), "state.v1.json"), backup, {
+        mode: 0o600,
+        flag: "wx",
+        flush: true,
+      }).catch((err) => {
+        if (err.code !== "EEXIST") throw err;
+      });
+    }
+    this.seq.set(id, events.length);
+    return events.length;
+  }
+
+  private async snapshot(id: string): Promise<SessionState | undefined> {
+    try {
+      const state = JSON.parse(await readFile(this.getStatePath(id), "utf8"));
+      if (state?.sessionId === id && Array.isArray(state.messages)) return state;
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT")
+        throw error;
+    }
+  }
+
+  async saveSession(input: SessionState): Promise<void> {
+    const state = redact(input);
+    if (state.readOnly || (state.schemaVersion ?? 1) > 2) throw new Error("只读会话");
+    const id = state.sessionId;
+    await ensureDir(this.getSessionDir(id));
+    state.lastSeq = await this.begin(id);
+    state.schemaVersion = 2;
+    input.schemaVersion = 2;
+    input.lastSeq = state.lastSeq;
+    const summary = createSessionSummary(state);
+    await writeJsonAtomic(this.getMetaPath(id), {
+      ...summary,
+      latestAssistantPreview: undefined,
+      latestUserPreview: undefined,
+    });
+    await writeJsonAtomic(this.getStatePath(id), state);
+    const unlock = await lock(join(this.rootPath, "index.lock"), 200);
+    try {
+      const index = await this.loadIndex();
+      await writeJsonAtomic(
+        this.getIndexPath(),
+        sortSessionsDescending([...index.filter((entry) => entry.id !== id), summary]),
+      );
+    } finally {
+      await unlock();
+    }
+  }
+
+  async appendEvent(id: string, event: SessionEvent) {
+    await ensureDir(this.getSessionDir(id));
+    const seq = (await this.begin(id)) + 1;
+    await appendFile(this.getTranscriptPath(id), `${JSON.stringify(redact({ ...event, seq }))}\n`, {
+      flush: true,
+      mode: 0o600,
+    });
+    this.seq.set(id, seq);
+  }
+
+  async loadSession(id: string): Promise<SessionState | undefined> {
+    const [snapshot, log] = await Promise.all([this.snapshot(id), this.readLog(id)]);
+    let state = snapshot;
+    if (!state) {
+      const meta = await this.loadMeta(id);
+      const summary = await this.getSummary(id);
+      if (!meta && !summary) return;
+      state = createSessionState({
+        sessionId: id,
+        kind: meta?.kind ?? summary?.kind ?? "interactive",
+        mode: summary?.mode ?? meta?.mode ?? "normal",
+        workspaceKey: meta?.workspaceKey ?? summary?.workspaceKey ?? "",
+        workspacePath: meta?.workspacePath ?? summary?.workspacePath ?? "",
+        now: meta?.createdAt ?? summary?.createdAt,
+        title: summary?.title ?? meta?.title,
+        parentSessionId: meta?.parentSessionId,
+      });
+      state.status = summary?.status ?? "idle";
+    }
+    const offset = snapshot ? (snapshot.lastSeq ?? log.firstSequenced) : 0;
+    if (log.damaged || offset > log.events.length) state.readOnly = "会话日志不连续，需人工核对";
+    if ((state.schemaVersion ?? 1) > 2) state.readOnly = "会话版本过高";
+    if (!state.readOnly) {
+      for (const event of log.events.slice(Math.max(offset, 0))) replay(state, event);
+    }
+    state.lastSeq = log.events.length;
+    return recover(state);
   }
 
   async getSummary(sessionId: string): Promise<SessionSummary | undefined> {
@@ -134,12 +266,18 @@ export class SessionStore {
       return undefined;
     }
 
+    const prompt = await this.getSummary(normalizedQuery);
+    if (
+      prompt?.kind === "prompt" &&
+      prompt.workspaceKey === options.workspaceKey &&
+      prompt.status !== "archived"
+    )
+      return prompt;
     const sessions = await this.listSessions({
       workspaceKey: options.includeAllWorkspaces ? undefined : options.workspaceKey,
       kind: options.kind,
       includeArchived: options.includeArchived,
     });
-
     const exactMatch = sessions.find(
       (session) =>
         session.id.toLowerCase() === normalizedQuery ||
@@ -173,9 +311,22 @@ export class SessionStore {
   private async loadIndex(): Promise<SessionSummary[]> {
     try {
       const content = await readFile(this.getIndexPath(), "utf8");
-      return JSON.parse(content) as SessionSummary[];
+      const values = JSON.parse(content);
+      if (Array.isArray(values) && values.every((item) => typeof item.id === "string"))
+        return redact(values);
+      throw new Error("索引错误");
     } catch {
-      return [];
+      const all: SessionSummary[] = [];
+      for (const id of await readdir(this.getSessionsRoot()).catch(() => [])) {
+        if (!/^[a-zA-Z0-9_-]+$/.test(id)) continue;
+        const state = await this.snapshot(id);
+        if (state) all.push(createSessionSummary(state));
+        else {
+          const meta = await this.loadMeta(id);
+          if (meta?.title) all.push(meta as SessionSummary);
+        }
+      }
+      return redact(all);
     }
   }
 
@@ -188,98 +339,6 @@ export class SessionStore {
     }
   }
 
-  private async rebuildSessionFromArtifacts(sessionId: string): Promise<SessionState | undefined> {
-    const [meta, summary, transcript] = await Promise.all([
-      this.loadMeta(sessionId),
-      this.getSummary(sessionId),
-      this.loadTranscriptEvents(sessionId),
-    ]);
-
-    if (!meta && !summary) {
-      return undefined;
-    }
-
-    const createdAt = meta?.createdAt ?? summary?.createdAt ?? new Date(0).toISOString();
-    const state = createSessionState({
-      sessionId,
-      kind: meta?.kind ?? summary?.kind ?? "interactive",
-      mode: summary?.mode ?? "normal",
-      workspaceKey: meta?.workspaceKey ?? summary?.workspaceKey ?? "",
-      workspacePath: meta?.workspacePath ?? summary?.workspacePath ?? "",
-      now: createdAt,
-      title: summary?.title ?? DEFAULT_SESSION_TITLE,
-      parentSessionId: meta?.parentSessionId ?? summary?.parentSessionId,
-    });
-
-    state.updatedAt = summary?.updatedAt ?? createdAt;
-    state.lastActiveAt = summary?.lastActiveAt ?? createdAt;
-    state.status = summary?.status ?? "idle";
-    state.archivedAt = summary?.archivedAt;
-
-    for (const event of transcript) {
-      switch (event.type) {
-        case "message":
-          state.messages.push(event.message);
-          break;
-        case "status":
-          state.status = event.status;
-          if (event.status !== "archived") {
-            state.archivedAt = undefined;
-          }
-          break;
-        case "plan":
-          state.pendingPlan = event.planState ?? undefined;
-          break;
-        case "fork":
-          state.parentSessionId ??= event.parentSessionId;
-          break;
-        case "archive":
-          state.status = "archived";
-          state.archivedAt = event.createdAt;
-          break;
-        case "clear":
-          state.messages = [];
-          state.pendingPlan = undefined;
-          state.status = "idle";
-          state.archivedAt = undefined;
-          break;
-        case "resume":
-          break;
-        default:
-          break;
-      }
-
-      state.updatedAt = event.createdAt;
-      state.lastActiveAt = event.createdAt;
-    }
-
-    if (!summary?.title || summary.title === DEFAULT_SESSION_TITLE) {
-      state.title =
-        state.messages.length > 0 ? createSessionSummary(state).title : DEFAULT_SESSION_TITLE;
-    }
-
-    return state;
-  }
-
-  private async loadTranscriptEvents(sessionId: string): Promise<SessionEvent[]> {
-    try {
-      const content = await readFile(this.getTranscriptPath(sessionId), "utf8");
-      return content
-        .split(/\r?\n/u)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .flatMap((line) => {
-          try {
-            return [JSON.parse(line) as SessionEvent];
-          } catch {
-            return [];
-          }
-        });
-    } catch {
-      return [];
-    }
-  }
-
   private getIndexPath(): string {
     return join(this.rootPath, "index.json");
   }
@@ -289,6 +348,7 @@ export class SessionStore {
   }
 
   private getSessionDir(sessionId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) throw new Error("非法会话编号");
     return join(this.getSessionsRoot(), sessionId);
   }
 

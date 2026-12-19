@@ -1,12 +1,22 @@
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import type { ToolDefinition } from "../../types/tool.js";
-import { generateDiff } from "../../utils/diff.js";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import micromatch from "micromatch";
+import { WorkspaceFS, verifyPattern } from "../../sandbox/workspace.js";
+import type { ToolDefinition, ToolResult } from "../../types/tool.js";
 
-interface ReadFileArgs {
-  path: string;
-  offset?: number;
-  limit?: number;
+const filePath = { type: "string", description: "工作区内文件路径" };
+const content = { type: "string", description: "文件内容" };
+
+function failure(label: string, error: unknown): ToolResult {
+  const code =
+    error instanceof Error && "code" in error && error.code === "POLICY_DENIED"
+      ? "POLICY_DENIED"
+      : "TOOL_ERROR";
+  return {
+    success: false,
+    code,
+    error: `${label}失败: ${error instanceof Error ? error.message : String(error)}`,
+  };
 }
 
 export const readFileTool: ToolDefinition = {
@@ -15,230 +25,105 @@ export const readFileTool: ToolDefinition = {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "文件路径" },
-      offset: { type: "number", description: "起始行号（从1开始）" },
-      limit: { type: "number", description: "读取行数" },
+      path: filePath,
+      offset: { type: "integer", minimum: 1, description: "起始行号（从1开始）" },
+      limit: { type: "integer", minimum: 1, description: "读取行数" },
     },
     required: ["path"],
   },
   requiresConfirm: false,
-  async execute(args) {
-    const { path, offset, limit } = args as unknown as ReadFileArgs;
-
+  async execute(args, context) {
     try {
-      const content = await fs.readFile(path, "utf-8");
-      const lines = content.split("\n");
-
-      const start = offset ? Math.max(1, offset) : 1;
-      const end = limit ? Math.min(lines.length, start + limit - 1) : lines.length;
-      const selectedLines = lines.slice(start - 1, end);
-
+      const offset = Number(args.offset ?? 1);
+      const limit = Number(args.limit ?? Number.MAX_SAFE_INTEGER);
+      if (
+        typeof args.path !== "string" ||
+        !Number.isSafeInteger(offset) ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        offset < 1
+      )
+        throw new Error("路径或行范围无效");
+      const workspace = new WorkspaceFS(context?.cwd);
+      const lines = workspace.read(args.path).toString("utf8").split("\n");
+      const endLine = Math.min(lines.length, offset + limit - 1);
       return {
         success: true,
         data: {
-          content: selectedLines.join("\n"),
+          content: lines.slice(offset - 1, endLine).join("\n"),
           totalLines: lines.length,
-          startLine: start,
-          endLine: end,
+          startLine: offset,
+          endLine,
         },
       };
     } catch (error) {
-      return {
-        success: false,
-        error: `读取文件失败: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return failure("读取文件", error);
     }
   },
 };
 
-interface EditFileArgs {
-  path: string;
-  oldString: string;
-  newString: string;
+// The dispatcher, not a raw .execute(args), owns the approved immutable candidate.
+async function requirePreview(): Promise<ToolResult> {
+  return {
+    success: false,
+    code: "APPROVAL_REQUIRED",
+    status: "denied",
+    effect: "none",
+    error: "文件变更须经受管预览和审批",
+  };
 }
-
 export const editFileTool: ToolDefinition = {
   name: "edit_file",
   description: "精确编辑文件内容（搜索替换）",
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "文件路径" },
-      oldString: { type: "string", description: "需要替换的原始文本" },
-      newString: { type: "string", description: "替换后的新文本" },
+      path: filePath,
+      oldString: { type: "string", minLength: 1, description: "非空原始文本，默认要求唯一命中" },
+      newString: { type: "string", description: "按字面量插入的新文本" },
+      occurrence: {
+        type: "integer",
+        minimum: 1,
+        description: "仅替换第几处，从 1 开始，与 replaceAll: true 互斥",
+      },
+      replaceAll: { type: "boolean", description: "显式替换所有不重叠的命中" },
     },
     required: ["path", "oldString", "newString"],
+    additionalProperties: false,
   },
   requiresConfirm: true,
-  async execute(args) {
-    const { path, oldString, newString } = args as unknown as EditFileArgs;
-
-    try {
-      const content = await fs.readFile(path, "utf-8");
-
-      if (!content.includes(oldString)) {
-        const lines = content.split("\n").length;
-        return {
-          success: false,
-          error: `在 ${path} 中未找到匹配的文本，文件共 ${lines} 行`,
-        };
-      }
-
-      const newContent = content.replaceAll(oldString, newString);
-      await fs.writeFile(path, newContent, "utf-8");
-
-      const diff = generateDiff(content, newContent);
-
-      return {
-        success: true,
-        data: { path, diff },
-        metadata: { filePath: path, diff },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: `编辑文件失败: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  },
+  execute: requirePreview,
 };
 
-interface WriteFileArgs {
-  path: string;
-  content: string;
-}
-
-export const writeFileTool: ToolDefinition = {
-  name: "write_file",
-  description: "写入/覆盖文件内容",
-  parameters: {
-    type: "object",
-    properties: {
-      path: { type: "string", description: "文件路径" },
-      content: { type: "string", description: "文件内容" },
+function wholeFile(name: string, description: string): ToolDefinition {
+  return {
+    name,
+    description,
+    parameters: {
+      type: "object",
+      properties: { path: filePath, content },
+      required: ["path", "content"],
+      additionalProperties: false,
     },
-    required: ["path", "content"],
-  },
-  requiresConfirm: true,
-  async execute(args) {
-    const { path: filePath, content } = args as unknown as WriteFileArgs;
-
-    try {
-      await fs.writeFile(filePath, content, "utf-8");
-
-      return {
-        success: true,
-        data: { path: filePath, length: content.length },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: `写入文件失败: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  },
-};
-
-interface CreateFileArgs {
-  path: string;
-  content: string;
+    requiresConfirm: true,
+    execute: requirePreview,
+  };
 }
 
-export const createFileTool: ToolDefinition = {
-  name: "create_file",
-  description: "创建新文件，自动创建目录",
-  parameters: {
-    type: "object",
-    properties: {
-      path: { type: "string", description: "文件路径" },
-      content: { type: "string", description: "文件内容" },
-    },
-    required: ["path", "content"],
-  },
-  requiresConfirm: true,
-  async execute(args) {
-    const { path: filePath, content } = args as unknown as CreateFileArgs;
-
-    try {
-      const dir = path.dirname(filePath);
-      await fs.mkdir(dir, { recursive: true });
-
-      await fs.writeFile(filePath, content, "utf-8");
-
-      return {
-        success: true,
-        data: { path: filePath, length: content.length },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: `创建文件失败: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  },
-};
-
-interface DeleteFileArgs {
-  path: string;
-}
-
+export const writeFileTool = wholeFile("write_file", "写入或整文件覆盖");
+export const createFileTool = wholeFile("create_file", "新建文件和缺失目录，拒绝同名覆盖");
 export const deleteFileTool: ToolDefinition = {
   name: "delete_file",
-  description: "删除文件",
+  description: "删除可备份的普通文件",
   parameters: {
     type: "object",
-    properties: {
-      path: { type: "string", description: "文件路径" },
-    },
+    properties: { path: filePath },
     required: ["path"],
+    additionalProperties: false,
   },
   requiresConfirm: true,
-  async execute(args) {
-    const { path: filePath } = args as unknown as DeleteFileArgs;
-
-    try {
-      await fs.unlink(filePath);
-
-      return {
-        success: true,
-        data: { path: filePath },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: `删除文件失败: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  },
+  execute: requirePreview,
 };
-
-interface ListDirArgs {
-  path: string;
-  depth?: number;
-  pattern?: string;
-}
-
-async function listDirRecursive(
-  dirPath: string,
-  maxDepth: number,
-  currentDepth: number,
-): Promise<Array<{ name: string; type: string; path: string }>> {
-  const entries = await fs.readdir(dirPath, { withFileTypes: true });
-  const result: Array<{ name: string; type: string; path: string }> = [];
-
-  for (const entry of entries) {
-    const entryPath = path.join(dirPath, entry.name);
-    const entryType = entry.isDirectory() ? "directory" : "file";
-    result.push({ name: entry.name, type: entryType, path: entryPath });
-
-    if (entry.isDirectory() && currentDepth < maxDepth) {
-      const subEntries = await listDirRecursive(entryPath, maxDepth, currentDepth + 1);
-      result.push(...subEntries);
-    }
-  }
-
-  return result;
-}
 
 export const listDirTool: ToolDefinition = {
   name: "list_dir",
@@ -247,32 +132,42 @@ export const listDirTool: ToolDefinition = {
     type: "object",
     properties: {
       path: { type: "string", description: "目录路径" },
-      depth: { type: "number", description: "递归深度（默认0，仅列出当前目录）" },
+      depth: { type: "integer", minimum: 0, description: "递归深度（默认0，仅列出当前目录）" },
       pattern: { type: "string", description: "文件名过滤模式（支持通配符）" },
     },
     required: ["path"],
   },
   requiresConfirm: false,
-  async execute(args) {
-    const { path: dirPath, depth = 0, pattern } = args as unknown as ListDirArgs;
-
+  async execute(args, context) {
     try {
-      let entries = await listDirRecursive(dirPath, depth, 0);
-
-      if (pattern) {
-        const regex = new RegExp(`^${pattern.replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i");
-        entries = entries.filter((entry) => regex.test(entry.name));
+      const workspace = new WorkspaceFS(context?.cwd);
+      const depth = Number(args.depth ?? 0);
+      if (typeof args.path !== "string" || !Number.isSafeInteger(depth) || depth < 0)
+        throw new Error("路径或深度无效");
+      const pattern = String(args.pattern ?? "*");
+      verifyPattern(pattern);
+      const matches = micromatch.matcher(pattern, { dot: true, nonegate: true });
+      const entries: { name: string; type: string; path: string }[] = [];
+      function walk(dir: string, remaining: number) {
+        for (const item of readdirSync(workspace.check(dir), { withFileTypes: true })) {
+          context?.signal.throwIfAborted();
+          const path = join(dir, item.name);
+          const directory = item.isDirectory();
+          try {
+            if (directory) workspace.check(path);
+            else workspace.read(path);
+          } catch {
+            continue;
+          }
+          if (matches(item.name))
+            entries.push({ name: item.name, type: directory ? "directory" : "file", path });
+          if (directory && remaining > 0) walk(path, remaining - 1);
+        }
       }
-
-      return {
-        success: true,
-        data: { entries, count: entries.length },
-      };
+      walk(workspace.check(args.path), depth);
+      return { success: true, data: { entries, count: entries.length } };
     } catch (error) {
-      return {
-        success: false,
-        error: `列出目录失败: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return failure("列出目录", error);
     }
   },
 };

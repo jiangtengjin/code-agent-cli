@@ -4,19 +4,20 @@ import chalk from "chalk";
 import ora from "ora";
 import { loadAgentDefinitions } from "../agents/loader.js";
 import { createSpawnAgentTool } from "../agents/spawn.js";
+import { refreshWorkspaceConfig } from "../config/resolver.js";
+import { executeLocal, isLocal, localCommands, trustStatus } from "../core/local.js";
+import { type RunResult, asFailure, describeRun, exitCode } from "../core/result.js";
+import { coordinateRun, newRun } from "../core/run.js";
 import { InteractionEventBridge } from "../interaction/bridge.js";
 import { InteractionEventEmitter } from "../interaction/emitter.js";
-import {
-  createConfirmToolCallWithInteraction,
-  createTrackedMessagesHandler,
-  toToolCall,
-} from "../interaction/runtime.js";
+import { createTrackedMessagesHandler, toToolCall } from "../interaction/runtime.js";
 import { CostTracker, formatCostSnapshot } from "../llm/cost-tracker.js";
 import type { LLMProvider } from "../llm/provider.js";
 import { createProviderFromConfig } from "../llm/registry.js";
 import type { RunContext } from "../modes/handler.js";
-import { executeApprovedPlan, formatPlanState } from "../modes/plan.js";
+import { formatPlanState } from "../modes/plan.js";
 import { ModeRouter } from "../modes/router.js";
+import { resolveTrust } from "../permissions/trust.js";
 import { createTaskTiming, formatTaskTiming } from "../session/execution.js";
 import { SessionPersistence } from "../session/persistence.js";
 import { createSessionSummary, forkSessionState } from "../session/runtime.js";
@@ -32,10 +33,11 @@ import type { PlanState } from "../types/plan.js";
 import type { LLMMessage, LLMToolCall, LLMUsage } from "../types/provider.js";
 import type { SessionState, SessionSummary } from "../types/session.js";
 import type { ToolResult } from "../types/tool.js";
-import { maskApiKey } from "../utils/api-key.js";
-import { isAbortError } from "../utils/error.js";
+import { redactText } from "../utils/redact.js";
+
+import { ApprovalService, displayApproval } from "../permissions/approval.js";
 import { formatDuration } from "../utils/format.js";
-import { isSensitivePath } from "../utils/security.js";
+import { redact } from "../utils/redact.js";
 
 export { formatTaskTiming } from "../session/execution.js";
 
@@ -98,7 +100,7 @@ ${chalk.cyan("│")}            ${chalk.bold("Code Agent CLI  v0.1.0")}         
 ${chalk.cyan("│")}             ${chalk.gray("终端原生编码智能体")}                 ${chalk.cyan("│")}
 ${chalk.cyan("│")}                                              ${chalk.cyan("│")}
 ${chalk.cyan("│")}  模型: ${chalk.green(providerLabel)}/${chalk.green(config.model?.model ?? "unknown")}
-${chalk.cyan("│")}  API: ${chalk.green(maskApiKey(config.model?.apiKey ?? ""))}
+${chalk.cyan("│")}  API: ${chalk.green(config.model?.apiKey ? "已配置" : "未配置")}
 ${chalk.cyan("│")}  目录: ${chalk.green(process.cwd())}
 ${mcpLine}
 ${chalk.cyan("│")}                                              ${chalk.cyan("│")}
@@ -143,6 +145,9 @@ const SESSION_STATUS_NAMES: Record<SessionSummary["status"], string> = {
 };
 
 const COMMANDS: SlashCommand[] = [
+  ...localCommands.map(([name, desc]) => ({ name, desc, keywords: [desc] })),
+  { name: "approve", desc: "批准一次 [ID] [session|persistent|verify]", keywords: ["批准"] },
+  { name: "reject", desc: "拒绝 [ID]", keywords: ["拒绝"] },
   {
     name: "help",
     desc: "显示帮助信息",
@@ -267,11 +272,11 @@ function getSessionStatusName(status: SessionSummary["status"]): string {
 }
 
 function logResumedSession(title: string): void {
-  console.log(chalk.green(`已恢复会话：${title}`));
+  console.log(chalk.green(`已恢复会话：${redactText(title)}`));
 }
 
 function logForkedSession(title: string): void {
-  console.log(chalk.green(`已基于会话派生新分支：${title}`));
+  console.log(chalk.green(`已基于会话派生新分支：${redactText(title)}`));
 }
 
 function logInterruptedSessionRestored(): void {
@@ -444,6 +449,12 @@ ${chalk.bold("可用命令:")}
   ${chalk.yellow("/clear")}          清空对话历史
   ${chalk.yellow("/usage")}         Show token usage
   ${chalk.yellow("/help")}           显示此帮助
+  /trust [allow|revoke]     信任本工作区或撤销
+  /permissions [revoke id] 查看或撤销许可
+  /approve [id] [session|persistent|verify]   批准
+  /reject [id]   拒绝   /cancel   中断
+  /reconcile <ID> applied|not-applied   核对未决动作
+  /rules [路径]  /init  /diff [组号]  /checkpoint [名称|list]  /undo  /restore <ID>
   ${chalk.yellow("/exit")}           退出
 `);
       break;
@@ -530,7 +541,7 @@ ${chalk.bold("可用命令:")}
       if (ctx.onExit) {
         await ctx.onExit(0);
       } else {
-        process.exit(0);
+        process.exitCode = 0;
       }
       return "exit";
 
@@ -542,7 +553,7 @@ ${chalk.bold("可用命令:")}
 }
 
 function displayError(error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = redactText((error as Error)?.message ?? String(error));
 
   if (message.includes("401")) {
     console.error(chalk.red("认证失败，请检查 API Key 配置"));
@@ -581,41 +592,12 @@ function printToolResult(toolCall: LLMToolCall, result: ToolResult, elapsedMs: n
   );
 }
 
-function userConfirm(toolCall: LLMToolCall, rl: readline.Interface): Promise<boolean> {
-  return new Promise((resolve) => {
-    const argsStr = JSON.stringify(toolCall.args, null, 2);
-    const isSensitive = isSensitivePath(argsStr);
-
-    const warning = isSensitive ? chalk.red("⚠ 检测到敏感文件操作！") : "";
-
-    rl.question(`${warning}\n确认执行 ${toolCall.name}? (y/N): `, (answer) => {
-      resolve(answer.toLowerCase() === "y");
-    });
-  });
-}
-
 function createInteractionBridge(): InteractionEventBridge {
   return new InteractionEventBridge(new InteractionEventEmitter());
 }
 
 const CHAT_PROMPT = chalk.dim("│ ") + chalk.cyan("❯ ");
 const SUGGESTION_LIMIT = 6;
-
-function isPlanApprovalInput(input: string): boolean {
-  const normalized = input.trim().toLowerCase();
-  return ["y", "yes", "确认", "执行", "继续"].includes(normalized);
-}
-
-function isPlanRejectInput(input: string): boolean {
-  const normalized = input.trim().toLowerCase();
-  return ["n", "no", "取消", "停止"].includes(normalized);
-}
-
-function printPlanState(plan: PlanState): void {
-  const header = chalk.dim("─── PLAN ──────────────────────────────────────");
-  const footer = chalk.dim("────────────────────────────────────────────────");
-  console.log(`\n${header}\n${formatPlanState(plan)}\n${footer}\n`);
-}
 
 function formatPlanProgress(plan: PlanState): string {
   const total = plan.steps.length;
@@ -639,7 +621,7 @@ function createProviderOrExit(config: Config): LLMProvider | null {
     return createProviderFromConfig(config);
   } catch (error) {
     displayError(error);
-    process.exit(1);
+    process.exitCode = 2;
     return null;
   }
 }
@@ -721,12 +703,12 @@ async function forkLoadedSession(store: SessionStore, source: SessionState): Pro
     now,
   });
 
-  await store.saveSession(forked);
   await store.appendEvent(forked.sessionId, {
     type: "fork",
     createdAt: now,
     parentSessionId: source.sessionId,
   });
+  await store.saveSession(forked);
 
   return forked;
 }
@@ -774,7 +756,7 @@ async function loadInitialSession(
   const store = new SessionStore(config.sessions.storePath);
   const queryOptions = {
     workspaceKey: workspace.key,
-    kind: "interactive" as const,
+    kind: config.sessions?.includePromptSessions ? undefined : ("interactive" as const),
     includeAllWorkspaces: Boolean(options.resumeAll),
   };
 
@@ -847,26 +829,21 @@ function registerSpawnAgentToolForCli(
   );
 }
 
-export async function runPrompt(config: Config, prompt: string): Promise<void> {
-  const provider = createProviderOrExit(config);
-  if (!provider) {
-    return;
-  }
-  const toolRegistry = createDefaultToolRegistry();
-  const mcpManager = new MCPServerManager(config.mcpServers, toolRegistry, {
-    onWarning: (message) => {
-      console.log(chalk.yellow(`\n${message}`));
-    },
-  });
-  const messages: LLMMessage[] = [];
+export async function runPrompt(
+  config: Config,
+  prompt: string,
+  options: { verify?: string; yolo?: boolean; trustWorkspace?: string } = {},
+): Promise<RunResult> {
+  const run = newRun();
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
   const timing = createTaskTiming();
   const usageTracker = new UsageTracker();
   const costTracker = new CostTracker(config.costGuard);
-  const modeRouter = new ModeRouter();
-  const mode: ChatMode = (config.mode as ChatMode) ?? "normal";
+  const messages: LLMMessage[] = [];
+  const mode = config.mode ?? "normal";
   let pendingPlan: PlanState | undefined;
   const interaction = createInteractionBridge();
-  const handler = modeRouter.getHandler(mode);
   const persistence = new SessionPersistence({
     enabled: config.sessions?.enabled !== false,
     storePath: config.sessions?.storePath,
@@ -877,18 +854,16 @@ export async function runPrompt(config: Config, prompt: string): Promise<void> {
     getMessages: () => messages,
     getPendingPlan: () => pendingPlan,
   });
-  const trackedMessages = createTrackedMessagesHandler(
-    interaction,
-    (nextMessages: LLMMessage[]) => persistence.handleMessagesChanged(nextMessages),
-    messages.length,
+  const tracked = createTrackedMessagesHandler(interaction, (next) =>
+    persistence.handleMessagesChanged(next),
   );
-
+  process.on("SIGINT", cancel);
   try {
-    await persistence.initialize();
-    await mcpManager.startAll();
-    await persistence.updateStatus("running");
-
-    const runContext = {
+    if (!prompt.trim() || (options.verify !== undefined && !options.verify.trim()))
+      throw new Error("任务和验证命令不能为空");
+    const provider = createProviderFromConfig(config);
+    const toolRegistry = createDefaultToolRegistry();
+    const ctx: RunContext = {
       provider,
       toolRegistry,
       messages,
@@ -896,91 +871,100 @@ export async function runPrompt(config: Config, prompt: string): Promise<void> {
       usageTracker,
       costTracker,
       timing,
-      skipConfirm: Boolean(config.yolo),
-      confirmToolCall: createConfirmToolCallWithInteraction(interaction, async () => false),
-      onMessagesChanged: (nextMessages: LLMMessage[]) =>
-        trackedMessages.handleMessagesChanged(nextMessages),
-      onPlanStateChanged: (plan?: PlanState) => persistence.handlePlanStateChanged(plan),
-      onStatusChanged: (
-        status: "idle" | "running" | "awaiting_plan_approval" | "interrupted" | "archived",
-        reason?: string,
-      ) => persistence.updateStatus(status, reason),
+      run,
+      abortSignal: controller.signal,
+      nonInteractive: true,
+      managed: true,
+      cwd: process.cwd(),
+      changes: () => persistence.getChanges(),
+      verify: options.verify
+        ? {
+            command: options.verify,
+            cwd: process.cwd(),
+            preapproved: Boolean(options.yolo && options.trustWorkspace),
+          }
+        : undefined,
+      skipConfirm: false,
+      confirmToolCall: async () => false,
+      onMessagesChanged: (next) => tracked.handleMessagesChanged(next),
+      onPlanStateChanged: (plan) => {
+        pendingPlan = plan;
+        return persistence.handlePlanStateChanged(plan);
+      },
+      onStatusChanged: (status, reason) => persistence.updateStatus(status, reason),
+      onRunChanged: (r, final) => persistence.recordRun(r, final),
+      onCall: (call) => persistence.recordCall(call),
+      release: () => persistence.release(),
       output: {
-        onAssistantMessage: (content: string) => {
-          console.log(content);
-        },
-        onTokenUsage: printTokenUsage,
-        onToolStart: (toolCall: LLMToolCall) => {
-          interaction.toolStarted(
-            toToolCall(toolCall),
-            Boolean(toolRegistry.get(toolCall.name)?.requiresConfirm),
-          );
-          printToolStart(toolCall);
-        },
-        onToolResult: (toolCall: LLMToolCall, result: ToolResult, elapsedMs: number) => {
-          interaction.toolFinished(toToolCall(toolCall), result);
-          printToolResult(toolCall, result, elapsedMs);
-        },
-        onWarning: (message: string) => {
-          console.log(chalk.yellow(`\n${message}`));
-        },
-        onPlanState: printPlanState,
+        onWarning: (message) => run.diagnostics.push({ code: "WARNING", message }),
+        onToolStart: (call) => interaction.toolStarted(toToolCall(call), false),
+        onToolResult: (call, result) => interaction.toolFinished(toToolCall(call), result),
       },
     };
-
-    const modeResult = await handler.run(prompt, runContext);
-
-    if (modeResult.planState) {
-      pendingPlan = modeResult.planState;
-      if (config.yolo) {
-        await persistence.updateStatus("running");
-        await executeApprovedPlan(
-          modeResult.planState,
-          {
-            ...runContext,
-            skipConfirm: true,
-            confirmToolCall: createConfirmToolCallWithInteraction(interaction, async () => true),
-          },
-          handler.maxIterations,
-        );
-        pendingPlan = undefined;
-        await persistence.handlePlanStateChanged(undefined);
-        await persistence.updateStatus("idle");
-      } else {
-        await persistence.updateStatus("awaiting_plan_approval");
-        console.log(
-          chalk.yellow("Plan generated. Re-run with --yolo or use interactive chat to execute it."),
-        );
-      }
-    } else {
-      await persistence.updateStatus("idle");
-    }
+    registerSpawnAgentToolForCli(
+      toolRegistry,
+      config,
+      () => ctx,
+      () => {},
+    );
+    await persistence.initialize();
+    await coordinateRun(prompt, new ModeRouter().getHandler(mode), ctx);
   } catch (error) {
-    displayError(error);
+    run.outcome = asFailure(error, "CONFIG_ERROR", controller.signal);
   } finally {
-    await mcpManager.stopAll();
+    process.removeListener("SIGINT", cancel);
   }
-
-  console.log(chalk.gray(formatTaskTiming(timing)));
+  if (run.outcome.kind === "completed") console.log(redactText(run.outcome.answer));
+  else console.error(redactText(describeRun(run)));
+  if (run.outcome.kind === "awaiting_plan") {
+    console.error(redactText(formatPlanState(run.outcome.plan)));
+    if (!persistence.getCurrentState()) console.error("未启用会话存储，请用交互模式重新生成计划");
+  }
+  const session = persistence.getCurrentState();
+  if (session) console.error(`会话 ${session.sessionId}`);
+  for (const d of run.diagnostics) console.error(redactText(`[${d.code}] ${d.message}`));
+  console.error(
+    redactText(
+      `${formatUsageSnapshot(usageTracker.snapshot(), config.model?.model ?? "unknown")}\n${formatTaskTiming(timing)}`,
+    ),
+  );
+  return run;
 }
 
 export async function startChat(config: Config, options: StartChatOptions = {}): Promise<void> {
   if (!config.model?.apiKey && !config.models && config.model?.provider !== "ollama") {
     console.error(chalk.red("API Key 未配置。请运行 code-agent init 初始化配置。"));
-    process.exit(1);
+    process.exitCode = 2;
     return;
   }
 
-  const provider = createProviderOrExit(config);
-  if (!provider) {
+  const initialProvider = createProviderOrExit(config);
+  if (!initialProvider) {
     return;
   }
+  let provider = initialProvider;
   const toolRegistry = createDefaultToolRegistry();
-  const mcpManager = new MCPServerManager(config.mcpServers, toolRegistry, {
-    onWarning: (message) => {
-      console.log(chalk.yellow(message));
-    },
-  });
+  const makeManager = () =>
+    new MCPServerManager(config.mcpServers, toolRegistry, {
+      onWarning: (message) => {
+        console.log(chalk.yellow(redactText(message)));
+      },
+    });
+  let mcpManager = makeManager();
+  async function syncTrust(force = false) {
+    if (!(await refreshWorkspaceConfig(config)) && !force) return;
+    await mcpManager.stopAll();
+    approvals.clearSession();
+    provider = createProviderFromConfig(config);
+    mcpManager = makeManager();
+    toolRegistry.unregister("spawn_agent");
+    registerSpawnAgentToolForCli(
+      toolRegistry,
+      config,
+      () => activeRunContext,
+      () => {},
+    );
+  }
   // spawn_agent 与 spinner 都在每轮循环内才成型，故用可变引用桥接
   let activeRunContext: RunContext | undefined;
   let activeSpinner: { text: string } | undefined;
@@ -994,6 +978,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
       }
     },
   );
+  const interactive = Boolean(process.stdout.isTTY && process.stdin.isTTY);
   const initialSessionLoad = await loadInitialSession(config, options);
   const initialSession = initialSessionLoad?.session;
   const messages: LLMMessage[] = initialSession ? [...initialSession.messages] : [];
@@ -1003,6 +988,9 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
   let mode: ChatMode = initialSession?.mode ?? (config.mode as ChatMode) ?? "normal";
   let pendingPlan: PlanState | undefined = initialSession?.pendingPlan;
   const interaction = createInteractionBridge();
+  const approvals = new ApprovalService(interaction, process.cwd(), (view) =>
+    console.log(displayApproval(view)),
+  );
   const sessionStore =
     config.sessions?.enabled !== false && config.sessions?.storePath
       ? new SessionStore(config.sessions.storePath)
@@ -1011,6 +999,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     enabled: config.sessions?.enabled !== false,
     storePath: config.sessions?.storePath,
     kind: "interactive",
+    onSessionChange: () => approvals.clearSession(),
     usageTracker,
     costTracker,
     getMode: () => mode,
@@ -1038,7 +1027,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
   let rawModeEnabled = false;
   let shutdownPromise: Promise<void> | undefined;
   let exitRequested = false;
-  let exitCode = 0;
+  let exitCodeValue = 0;
   let exitHandled = false;
   let activeRun:
     | {
@@ -1068,6 +1057,17 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     interaction.sessionChanged(createSessionSummary(state));
   }
 
+  async function describeRecovery(state: SessionState) {
+    if (state.lastRun) console.log(redactText(describeRun(state.lastRun)));
+    if (state.pendingPlan) console.log(redactText(formatPlanState(state.pendingPlan)));
+    if (state.readOnly) console.log(state.readOnly);
+    if (state.review)
+      console.log(
+        `待核对 ${state.review.name} ${state.review.target} ${state.review.at} /reconcile ${state.review.callId} applied|not-applied`,
+      );
+    if (state.workspaceIdentity && state.workspaceIdentity === resolveTrust().identity)
+      for (const line of await persistence.getChanges().reconcile()) console.log(redactText(line));
+  }
   function printSessionSummary(): void {
     const state = persistence.getCurrentState();
     if (!state) {
@@ -1079,10 +1079,10 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     console.log(
       [
         `会话编号：${summary.id}`,
-        `标题：${summary.title}`,
+        `标题：${redactText(summary.title)}`,
         `状态：${getSessionStatusName(summary.status)}`,
         `模式：${getModeName(summary.mode)}`,
-        `工作区：${summary.workspacePath}`,
+        `工作区：${redactText(summary.workspacePath)}`,
         `轮次：${summary.turnCount}`,
       ].join("\n"),
     );
@@ -1101,6 +1101,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     }
 
     applySessionState(resolved.session);
+    await describeRecovery(resolved.session);
     interaction.resumeLoaded(resolved.session.sessionId, {
       resumedFromInterrupted: resolved.resumedFromInterrupted,
       forkedFromSessionId: resolved.session.parentSessionId,
@@ -1124,7 +1125,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     const workspace = await resolveWorkspace(process.cwd());
     const sessions = await sessionStore.listSessions({
       workspaceKey: options.resumeAll ? undefined : workspace.key,
-      kind: "interactive",
+      kind: config.sessions?.includePromptSessions ? undefined : "interactive",
     });
 
     if (sessions.length === 0) {
@@ -1179,7 +1180,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     if (!query) {
       const sessions = await sessionStore.listSessions({
         workspaceKey: workspace.key,
-        kind: "interactive",
+        kind: config.sessions?.includePromptSessions ? undefined : "interactive",
       });
 
       if (sessions.length === 0) {
@@ -1193,7 +1194,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
 
     const summary = await sessionStore.findSessionByQuery(query, {
       workspaceKey: workspace.key,
-      kind: "interactive",
+      kind: config.sessions?.includePromptSessions ? undefined : "interactive",
     });
 
     if (!summary) {
@@ -1245,7 +1246,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     const workspace = await resolveWorkspace(process.cwd());
     const summary = await sessionStore.findSessionByQuery(query, {
       workspaceKey: workspace.key,
-      kind: "interactive",
+      kind: config.sessions?.includePromptSessions ? undefined : "interactive",
       includeArchived: true,
     });
 
@@ -1266,11 +1267,14 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
   async function shutdown(options: { exit?: boolean; exitCode?: number } = {}): Promise<void> {
     if (options.exit) {
       exitRequested = true;
-      exitCode = options.exitCode ?? 0;
+      exitCodeValue = options.exitCode ?? 0;
     }
 
     if (!shutdownPromise) {
       shutdownPromise = Promise.resolve().then(async () => {
+        process.removeListener("SIGINT", requestInterrupt);
+        approvals.cancel();
+        approvals.clearSession();
         if (keypressListenerAttached && cleanupHooks.keypressListener) {
           try {
             process.stdin.removeListener("keypress", cleanupHooks.keypressListener);
@@ -1332,7 +1336,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     if (exitRequested && !exitHandled) {
       exitHandled = true;
       console.log();
-      process.exit(exitCode);
+      process.exitCode = exitCodeValue;
     }
   }
 
@@ -1348,8 +1352,9 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
   await persistence.initialize();
   if (initialSession) {
     persistence.hydrate(initialSession);
+    await runSetup(() => describeRecovery(initialSession));
   }
-  await mcpManager.startAll();
+  if (interactive) console.log(trustStatus(process.cwd()));
   await runSetup(() => displayWelcome(config, provider, mcpManager.getSummary()));
   if (initialSessionLoad?.session) {
     interaction.resumeLoaded(initialSessionLoad.session.sessionId, {
@@ -1363,7 +1368,8 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
       input: process.stdin,
       output: process.stdout,
       prompt: "",
-      terminal: true,
+      terminal: interactive,
+      crlfDelay: Number.POSITIVE_INFINITY,
     }),
   );
   cleanupHooks.readline = rl;
@@ -1381,29 +1387,11 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
   }
 
   function setMode(nextMode: ChatMode): void {
-    mode = nextMode;
-    if (nextMode !== "plan") {
-      pendingPlan = undefined;
-    }
-  }
-
-  async function resetInterruptedPlanState(): Promise<void> {
-    if (!pendingPlan) {
+    if (pendingPlan || activeRun) {
+      console.log("请先结束当前任务或取消计划");
       return;
     }
-
-    let changed = false;
-    for (const step of pendingPlan.steps) {
-      if (step.status === "running") {
-        step.status = "pending";
-        step.error = undefined;
-        changed = true;
-      }
-    }
-
-    if (changed) {
-      await persistence.handlePlanStateChanged(pendingPlan);
-    }
+    mode = nextMode;
   }
 
   function formatSuggestionRows(line: string): string[] {
@@ -1490,6 +1478,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
   }
 
   function promptNextInput(): void {
+    if (!interactive || cleanupHooks.readlineClosed) return;
     clearSuggestionBlock();
     drawInputFrame(mode);
     setChatPrompt();
@@ -1518,15 +1507,9 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
 
       activeRun.forceExitRequested = true;
       exitRequested = true;
-      exitCode = 130;
+      exitCodeValue = 130;
       activeRun.spinner.stop();
-      console.log(chalk.yellow("再次收到中断信号，已持久化会话状态，正在退出。"));
-      void persistence
-        .updateStatus("interrupted", "ctrl_c")
-        .catch(() => undefined)
-        .finally(() => {
-          void shutdown({ exit: true, exitCode: 130 });
-        });
+      console.log("正在终止当前执行并清理资源");
       return;
     }
 
@@ -1534,12 +1517,22 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
     activeRun.controller.abort();
   }
 
+  let localController: AbortController | undefined;
+  let handlingInterrupt = false;
+  function requestInterrupt() {
+    if (handlingInterrupt) return;
+    handlingInterrupt = true;
+    queueMicrotask(() => {
+      handlingInterrupt = false;
+    });
+    if (activeRun) requestActiveRunInterrupt();
+    else if (localController) localController.abort();
+    else void shutdown({ exit: true });
+  }
   const onKeypress: KeypressListener = (_str, key) => {
     if (key.ctrl && key.name === "c") {
       clearSuggestionBlock();
-      if (activeRun) {
-        requestActiveRunInterrupt();
-      }
+      requestInterrupt();
       return;
     }
 
@@ -1580,7 +1573,9 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
   });
 
   await runSetup(() => {
-    rl.on("line", async (input: string) => {
+    let queue = Promise.resolve();
+    const accept = async (input: string) => {
+      if (exitRequested || (!interactive && exitCodeValue)) return;
       clearSuggestionBlock();
       const trimmed = input.trim();
       if (!trimmed) {
@@ -1588,6 +1583,25 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
         return;
       }
 
+      if (isLocal(trimmed)) {
+        const localAbort = new AbortController();
+        localController = localAbort;
+        try {
+          const message = await executeLocal(trimmed, {
+            cwd: process.cwd(),
+            persistence,
+            interactive,
+            signal: localAbort.signal,
+            approvals,
+            reset: () => syncTrust(true),
+          });
+          console.log(redactText(message));
+        } finally {
+          localController = undefined;
+          promptNextInput();
+        }
+        return;
+      }
       if (trimmed.startsWith("/")) {
         const commandResult = await handleSlashCommand(trimmed, {
           messages,
@@ -1603,6 +1617,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
             pendingPlan = undefined;
           },
           onMessagesCleared: () => {
+            approvals.clearSession();
             trackedMessages.setTrackedCount(0);
           },
           onSessionUpdated: (reason) => persistence.handleSessionUpdated(reason),
@@ -1620,6 +1635,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
         return;
       }
 
+      await syncTrust();
       const timing = createTaskTiming();
       const spinner = ora({ text: "AI thinking...", color: "cyan" }).start();
       activeSpinner = spinner;
@@ -1631,8 +1647,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
         interruptRequested: false,
         forceExitRequested: false,
       };
-      await persistence.updateStatus("running");
-      const runContext = {
+      const runContext: RunContext = {
         provider,
         toolRegistry,
         messages,
@@ -1641,14 +1656,28 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
         costTracker,
         timing,
         abortSignal: abortController.signal,
-        skipConfirm: Boolean(config.yolo),
-        confirmToolCall: createConfirmToolCallWithInteraction(
-          interaction,
-          (toolCall: LLMToolCall) => userConfirm(toolCall, rl),
-        ),
+        skipConfirm: false,
+        approvals,
+        review: persistence.reviewRequired(),
+        confirmedActions: persistence.confirmedActions(),
+        mcp: () => mcpManager,
+        nonInteractive: !interactive,
+        managed: true,
+        cwd: process.cwd(),
+        changes: () => persistence.getChanges(),
+        onRunChanged: (r, final) => persistence.recordRun(r, final),
+        onCall: (call) => persistence.recordCall(call),
+        release: () => persistence.release(),
+        confirmToolCall: (call, preview) => {
+          spinner.stop();
+          return approvals.ask(call, abortController.signal, preview);
+        },
         onMessagesChanged: (nextMessages: LLMMessage[]) =>
           trackedMessages.handleMessagesChanged(nextMessages),
-        onPlanStateChanged: (plan?: PlanState) => persistence.handlePlanStateChanged(plan),
+        onPlanStateChanged: (plan?: PlanState) => {
+          pendingPlan = plan;
+          return persistence.handlePlanStateChanged(plan);
+        },
         onStatusChanged: (
           status: "idle" | "running" | "awaiting_plan_approval" | "interrupted" | "archived",
           reason?: string,
@@ -1664,7 +1693,7 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
             spinner.stop();
             const header = chalk.dim("─── AI ────────────────────────────────────────");
             const footer = chalk.dim("────────────────────────────────────────────────");
-            console.log(`\n${header}\n${content}\n${footer}\n`);
+            console.log(`\n${header}\n${redactText(content)}\n${footer}\n`);
           },
           onTokenUsage: (usage: LLMUsage) => {
             spinner.stop();
@@ -1676,16 +1705,16 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
               toToolCall(toolCall),
               Boolean(toolRegistry.get(toolCall.name)?.requiresConfirm),
             );
-            printToolStart(toolCall);
+            printToolStart(redact(toolCall));
           },
           onToolResult: (toolCall: LLMToolCall, result: ToolResult, elapsedMs: number) => {
             spinner.stop();
             interaction.toolFinished(toToolCall(toolCall), result);
-            printToolResult(toolCall, result, elapsedMs);
+            printToolResult(redact(toolCall), redact(result), elapsedMs);
           },
           onWarning: (message: string) => {
             spinner.stop();
-            console.log(chalk.yellow(message));
+            console.log(chalk.yellow(redactText(message)));
           },
           onPlanState: (plan: PlanState) => {
             spinner.text = formatPlanProgress(plan);
@@ -1697,42 +1726,15 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
       activeRunContext = runContext;
 
       try {
-        if (mode === "plan" && pendingPlan) {
-          if (isPlanApprovalInput(trimmed)) {
-            const approvedPlan = pendingPlan;
-            await executeApprovedPlan(approvedPlan, runContext, handler.maxIterations);
-            pendingPlan = undefined;
-            await persistence.handlePlanStateChanged(undefined);
-            await persistence.updateStatus("idle");
-          } else if (isPlanRejectInput(trimmed)) {
-            pendingPlan = undefined;
-            await persistence.handlePlanStateChanged(undefined);
-            await persistence.updateStatus("idle");
-            spinner.stop();
-            console.log(chalk.yellow("已取消当前计划"));
-          } else {
-            const result = await handler.run(
-              `${pendingPlan.originalTask}\n\n用户反馈：${trimmed}`,
-              runContext,
-            );
-            pendingPlan = result.planState;
-            await persistence.updateStatus("awaiting_plan_approval");
-          }
-        } else {
-          const result = await handler.run(trimmed, runContext);
-          pendingPlan = result.planState;
-          await persistence.updateStatus(result.planState ? "awaiting_plan_approval" : "idle");
-        }
-      } catch (error) {
-        if (activeRun?.interruptRequested && isAbortError(error)) {
-          await resetInterruptedPlanState();
-          await persistence.updateStatus("interrupted", "ctrl_c");
-          spinner.stop();
-          console.log(chalk.yellow("当前执行已中断，会话已保留，可稍后继续恢复。"));
-        } else {
-          await persistence.updateStatus("idle");
-          spinner.stop();
-          displayError(error);
+        const run = await coordinateRun(trimmed, handler, runContext, pendingPlan);
+        spinner.stop();
+        if (run.outcome.kind === "cancelled" && interactive)
+          console.log(redactText(describeRun(run)));
+        else if (run.outcome.kind !== "completed") console.error(redactText(describeRun(run)));
+        else if (interactive) console.log(redactText(describeRun(run)));
+        if (runContext.nonInteractive && exitCode(run.outcome)) {
+          process.exitCode = exitCode(run.outcome);
+          exitCodeValue = process.exitCode;
         }
       } finally {
         activeRun = undefined;
@@ -1742,11 +1744,70 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
       }
 
       if (exitRequested) {
+        await shutdown({ exit: true, exitCode: exitCodeValue });
         return;
       }
 
       console.log(chalk.gray(formatTaskTiming(timing)));
       promptNextInput();
+    };
+    process.on("SIGINT", requestInterrupt);
+    rl.on("line", (input: string) => {
+      if (interactive && /^\/(trust|permissions) revoke(?:\s|$)/.test(input.trim())) {
+        activeRun?.controller.abort();
+        localController?.abort();
+        approvals.cancel();
+        return accept(input);
+      }
+      if (interactive && approvals.size) {
+        const match =
+          /^\/(approve|reject)(?:\s+([a-z0-9]+))?(?:\s+(verify|session|persistent))?$/iu.exec(
+            input.trim(),
+          );
+        const yes = /^(y|批准)$/iu.test(input.trim());
+        if (!match && !yes && !/^(n|拒绝)?$/iu.test(input.trim())) {
+          console.log("请输入批准或拒绝");
+          return;
+        }
+        try {
+          console.log(
+            approvals.resolve(
+              yes || match?.[1].toLowerCase() === "approve",
+              match?.[2],
+              match?.[3],
+              (call) => {
+                if (activeRunContext) activeRunContext.verificationCall = call.id;
+              },
+            ),
+          );
+        } catch (error) {
+          displayError(error);
+        }
+        return;
+      }
+      if (interactive && activeRun) {
+        if (input.trim() === "/cancel") requestInterrupt();
+        else console.log("当前任务正在执行");
+        return;
+      }
+      queue = queue
+        .then(() => accept(input))
+        .catch((error) => {
+          displayError(error);
+          if (!interactive) exitCodeValue = 1;
+        });
+      return queue;
+    });
+    if (interactive) rl.on("SIGINT", requestInterrupt);
+    rl.on("close", async () => {
+      cleanupHooks.readlineClosed = true;
+      cleanupHooks.readlineClosing = false;
+      if (interactive) {
+        approvals.cancel();
+        activeRun?.controller.abort();
+      }
+      await queue;
+      await shutdown({ exit: true, exitCode: exitCodeValue });
     });
   });
 
@@ -1764,13 +1825,5 @@ export async function startChat(config: Config, options: StartChatOptions = {}):
 
   await runSetup(() => {
     promptNextInput();
-  });
-
-  await runSetup(() => {
-    rl.on("close", async () => {
-      cleanupHooks.readlineClosed = true;
-      cleanupHooks.readlineClosing = false;
-      await shutdown({ exit: true, exitCode: 0 });
-    });
   });
 }

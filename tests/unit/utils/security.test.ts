@@ -9,7 +9,7 @@ describe("安全工具函数", () => {
   describe("isSensitivePath", () => {
     it("应该识别敏感文件", () => {
       expect(isSensitivePath(".env")).toBe(true);
-      expect(isSensitivePath("config.json")).toBe(true);
+      expect(isSensitivePath(".code-agent.jsonc")).toBe(true);
       expect(isSensitivePath("secret.pem")).toBe(true);
       expect(isSensitivePath("credentials.yaml")).toBe(true);
     });
@@ -22,13 +22,14 @@ describe("安全工具函数", () => {
     it("应该忽略普通文件", () => {
       expect(isSensitivePath("src/app.ts")).toBe(false);
       expect(isSensitivePath("README.md")).toBe(false);
+      expect(isSensitivePath("src/config.json")).toBe(false);
     });
   });
 
   describe("requiresExtraConfirm", () => {
     it("应该对敏感文件要求二次确认", () => {
       expect(requiresExtraConfirm(".env")).toBe(true);
-      expect(requiresExtraConfirm("config.json")).toBe(true);
+      expect(requiresExtraConfirm("credentials.json")).toBe(true);
     });
 
     it("应该对普通文件不要求二次确认", () => {

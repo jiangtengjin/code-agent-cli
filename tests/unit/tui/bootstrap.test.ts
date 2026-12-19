@@ -44,7 +44,8 @@ describe("startInteractiveShell", () => {
   });
 
   it("renders the ink app when the terminal supports tui mode", async () => {
-    const renderApp = vi.fn();
+    const waitUntilExit=vi.fn(async()=>{}); const dispose=vi.fn(async()=>{});
+    const renderApp = vi.fn(()=>({waitUntilExit}));
     const startPlainChat = vi.fn();
     const submitTask = vi.fn(async () => undefined);
     const executeCommand = vi.fn(async () => ({
@@ -55,7 +56,7 @@ describe("startInteractiveShell", () => {
       (): TUIChatController => ({
         submitTask,
         executeCommand,
-        initialize,
+        initialize,dispose,
       }),
     );
     const shellStore: ShellStore = {
@@ -113,7 +114,7 @@ describe("startInteractiveShell", () => {
       },
       shellStore,
       onSubmitTask: expect.any(Function),
-      onExecuteCommand: expect.any(Function),
+      onExecuteCommand: expect.any(Function),onInterrupt:expect.any(Function),
     });
     expect(startPlainChat).not.toHaveBeenCalled();
     expect(createChatController).toHaveBeenCalledWith(config, {
@@ -128,6 +129,9 @@ describe("startInteractiveShell", () => {
         initialScene: "home",
       },
     });
+    expect(waitUntilExit).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(shellStore.dispose).toHaveBeenCalledTimes(1);
     expect(result.renderer).toBe("ink");
     expect(result.scene).toBe("home");
   });

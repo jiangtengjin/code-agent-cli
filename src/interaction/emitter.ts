@@ -1,12 +1,21 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { redact } from "../utils/redact.js";
 import type { InteractionEvent, InteractionEventOfType, InteractionEventType } from "./events.js";
 
 export type InteractionEventListener = (event: InteractionEvent) => void;
 
 export class InteractionEventEmitter {
+  private seq = 0;
+  private readonly owners = new AsyncLocalStorage<{ ownerSessionId: string; runId: string }>();
+  duringRun<T>(ownerSessionId: string, runId: string, callback: () => T): T {
+    return this.owners.run({ ownerSessionId, runId }, callback);
+  }
   private readonly listeners = new Set<InteractionEventListener>();
   private readonly listenersByType = new Map<InteractionEventType, Set<InteractionEventListener>>();
 
-  emit<TEvent extends InteractionEvent>(event: TEvent): TEvent {
+  emit<TEvent extends InteractionEvent>(input: TEvent): TEvent {
+    const owner = this.owners.getStore();
+    const event = redact(owner ? { ...input, ...owner, seq: ++this.seq } : input);
     for (const listener of this.listeners) {
       listener(event);
     }

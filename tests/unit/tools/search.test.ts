@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { globSearchTool, grepSearchTool } from "../../../src/tools/built-in/search.js";
 
 describe("glob_search tool", () => {
@@ -9,12 +9,14 @@ describe("glob_search tool", () => {
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "test-"));
+    vi.spyOn(process, "cwd").mockReturnValue(tempDir);
     await fs.writeFile(path.join(tempDir, "test.txt"), "content");
     await fs.writeFile(path.join(tempDir, "test.ts"), "content");
     await fs.writeFile(path.join(tempDir, "other.js"), "content");
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
@@ -44,11 +46,13 @@ describe("grep_search tool", () => {
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "test-"));
+    vi.spyOn(process, "cwd").mockReturnValue(tempDir);
     await fs.writeFile(path.join(tempDir, "test.txt"), "Hello World\nTest Line");
     await fs.writeFile(path.join(tempDir, "other.txt"), "Another Line");
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
@@ -110,6 +114,17 @@ describe("grep_search tool", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("不存在");
+  });
+
+  it("中断时不等待耗时的正则表达式结束", async () => {
+    await fs.writeFile(path.join(tempDir, "slow.txt"), `${"a".repeat(100_000)}!`);
+    const controller = new AbortController();
+    const pending = grepSearchTool.execute(
+      { pattern: "^(a+)+$", path: tempDir, include: "slow.txt" },
+      { signal: controller.signal, callId: "slow" },
+    );
+    setImmediate(() => controller.abort());
+    await expect(pending).resolves.toMatchObject({ success: false });
   });
 
   it("无效正则表达式应返回错误", async () => {

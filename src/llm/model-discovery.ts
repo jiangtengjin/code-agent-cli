@@ -9,6 +9,8 @@
  */
 
 import type { LLMConfig } from "../types/config.js";
+import { redactText } from "../utils/redact.js";
+import { canonicalEndpoint, resolveCredential } from "./endpoint.js";
 
 /** 单个可用模型 */
 export interface DiscoveredModel {
@@ -77,13 +79,20 @@ export async function fetchAvailableModels(
 
   let response: Response;
   try {
-    response = await doFetch(`${baseUrl}/models`, {
-      headers: config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {},
+    const url = canonicalEndpoint(baseUrl);
+    const apiKey = resolveCredential(config.apiKey);
+    response = await doFetch(`${url}/models`, {
+      redirect: "error",
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
       signal: timeoutSignal,
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    return { models: [], failure: "network", message: describeFailure("network", detail) };
+    return {
+      models: [],
+      failure: "network",
+      message: describeFailure("network", redactText(detail)),
+    };
   }
 
   if (response.status === 401 || response.status === 403) {
@@ -124,9 +133,9 @@ function parseModelList(payload: unknown): DiscoveredModel[] {
     if (typeof record.id !== "string" || !record.id) continue;
 
     models.push({
-      id: record.id,
+      id: redactText(record.id),
       created: typeof record.created === "number" ? record.created : undefined,
-      ownedBy: typeof record.owned_by === "string" ? record.owned_by : undefined,
+      ownedBy: typeof record.owned_by === "string" ? redactText(record.owned_by) : undefined,
     });
   }
 

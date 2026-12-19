@@ -8,34 +8,18 @@
  *   config edit                 — 打开编辑器编辑配置文件
  */
 
-import { getGlobalConfigPath, loadConfigFile, writeConfigFile } from "../config/manager.js";
+import { getGlobalConfigPath, loadConfigFile, updateConfigField } from "../config/manager.js";
 import { error, info } from "../utils/logger.js";
+import { redact, redactText } from "../utils/redact.js";
 
 /** 设置配置项，支持点号分隔的嵌套路径 */
 export function configSet(key: string, value: string): void {
   try {
     const configPath = getGlobalConfigPath();
-    const config = loadConfigFile(configPath);
-    const keys = key.split(".");
-    let current: Record<string, unknown> = config as Record<string, unknown>;
-
-    // 逐层导航到目标父节点，自动创建中间对象
-    for (let i = 0; i < keys.length - 1; i++) {
-      if (!current[keys[i]] || typeof current[keys[i]] !== "object") {
-        current[keys[i]] = {};
-      }
-      current = current[keys[i]] as Record<string, unknown>;
-    }
-
-    // 设置值（尝试解析 JSON，失败则存为字符串）
-    const lastKey = keys[keys.length - 1];
-    const parsedValue = tryParseJSON(value);
-    current[lastKey] = parsedValue;
-
-    writeConfigFile(configPath, config);
-    info(`配置已更新: ${key} = ${value}`);
+    updateConfigField(configPath, key, tryParseJSON(value));
+    info(`配置已更新: ${redactText(key)}`);
   } catch (err) {
-    error(`设置配置失败: ${err}`);
+    error(`设置配置失败: ${redactText(String(err))}`);
   }
 }
 
@@ -43,12 +27,12 @@ export function configSet(key: string, value: string): void {
 export function configGet(key: string): void {
   try {
     const configPath = getGlobalConfigPath();
-    const config = loadConfigFile(configPath);
+    const config = redact(loadConfigFile(configPath));
     const keys = key.split(".");
     let current: unknown = config;
 
     for (const k of keys) {
-      if (current && typeof current === "object" && k in (current as Record<string, unknown>)) {
+      if (current && typeof current === "object" && Object.hasOwn(current, k)) {
         current = (current as Record<string, unknown>)[k];
       } else {
         console.log(`配置未找到: ${key}`);
@@ -58,7 +42,7 @@ export function configGet(key: string): void {
 
     console.log(typeof current === "string" ? current : JSON.stringify(current, null, 2));
   } catch (err) {
-    error(`读取配置失败: ${err}`);
+    error(`读取配置失败: ${redactText(String(err))}`);
   }
 }
 
@@ -66,10 +50,10 @@ export function configGet(key: string): void {
 export function configList(): void {
   try {
     const configPath = getGlobalConfigPath();
-    const config = loadConfigFile(configPath);
+    const config = redact(loadConfigFile(configPath));
     console.log(JSON.stringify(config, null, 2));
   } catch (err) {
-    error(`读取配置失败: ${err}`);
+    error(`读取配置失败: ${redactText(String(err))}`);
   }
 }
 

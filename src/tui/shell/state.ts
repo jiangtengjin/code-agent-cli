@@ -77,6 +77,10 @@ export interface ShellApprovalState {
 }
 
 export interface ShellState {
+  lastSeq?: number;
+  activeRunId?: string;
+  lastWarning?: string;
+  runDetail?: string;
   activeScene: TUIScene;
   currentSession?: SessionSummary;
   chat: ShellChatState;
@@ -99,6 +103,7 @@ export interface ShellState {
  * 用户不必离开对话就能看完，Esc 即回。
  */
 export interface StatusSummary {
+  trust?: string;
   sessionTitle: string;
   sessionId?: string;
   sessionStatus?: SessionStatus;
@@ -201,6 +206,7 @@ export function selectStatusSummary(state: ShellState): StatusSummary {
 
   return {
     sessionTitle: state.currentSession?.title || "New session",
+    trust: state.runtime?.trust,
     sessionId: state.currentSession?.id,
     sessionStatus: state.currentSession?.status,
     mode: state.currentSession?.mode,
@@ -257,6 +263,9 @@ function countTasksByStatus(tasks: ShellTaskEntry[]): Record<InteractionTaskStat
     awaiting_approval: 0,
     completed: 0,
     failed: 0,
+    blocked: 0,
+    cancelled: 0,
+    incomplete: 0,
   };
 
   for (const task of tasks) {
@@ -272,7 +281,7 @@ export function selectTaskBoardSummary(state: ShellState): TaskBoardSummary {
     .filter((task) => task.status === "pending")
     .sort(compareTasksByRecency);
   const finished = state.tasks
-    .filter((task) => task.status === "completed" || task.status === "failed")
+    .filter((task) => !isActiveTask(task) && task.status !== "pending")
     .sort(compareTasksByRecency);
 
   return {

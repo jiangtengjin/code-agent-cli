@@ -7,7 +7,12 @@ import type { SessionSummary } from "../types/session.js";
 import type { ToolCall, ToolResult } from "../types/tool.js";
 
 export type ApprovalRiskLevel = "low" | "medium" | "high";
-export type ApprovalResolution = "approved" | "approved_once" | "approved_similar" | "rejected";
+export type ApprovalResolution =
+  | "approved"
+  | "approved_once"
+  | "approved_similar"
+  | "rejected"
+  | "cancelled";
 
 export interface ApprovalRequest {
   id: string;
@@ -23,6 +28,9 @@ export type InteractionTaskStatus =
   | "pending"
   | "running"
   | "awaiting_approval"
+  | "blocked"
+  | "cancelled"
+  | "incomplete"
   | "completed"
   | "failed";
 
@@ -84,6 +92,7 @@ export interface ConfigSnapshot {
  * 现在跑在哪个模型上」，所以把这三者合成一个事件推给 Shell。
  */
 export interface RuntimeUsageSnapshot {
+  trust?: string;
   modelName: string;
   usage: UsageSnapshot;
   cost?: CostSnapshot;
@@ -108,6 +117,9 @@ export interface MCPHealthSnapshot {
  * 点，成本差一个数量级。
  */
 export interface InteractionAgentScope {
+  ownerSessionId?: string;
+  runId?: string;
+  seq?: number;
   /** 子 agent 的运行实例 id，主 agent 事件不带 */
   agentId?: string;
   /** 派生该子 agent 的父级 id，顶层子 agent 不带 */
@@ -128,6 +140,12 @@ export type InteractionEvent = InteractionAgentScope &
         createdAt: string;
         message: LLMMessage;
       }
+    | {
+        type: "tool.prepared";
+        createdAt: string;
+        toolCall: ToolCall;
+      }
+    | { type: "run.warning"; createdAt: string; message: string }
     | {
         type: "tool.started";
         createdAt: string;

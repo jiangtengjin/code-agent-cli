@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MCPServerManager, buildMCPRegistryToolName } from "../../../../src/tools/mcp/manager.js";
 import { ToolRegistry } from "../../../../src/tools/registry.js";
 import type { MCPCallToolResult, MCPToolDefinition } from "../../../../src/types/mcp.js";
 import type { ToolDefinition } from "../../../../src/types/tool.js";
+
+vi.mock("../../../../src/permissions/trust.js", () => ({
+  resolveTrust: () => ({ trusted: true, digest: "fixture" }),
+}));
 
 class FakeMCPClient {
   connected = false;
@@ -71,6 +75,19 @@ describe("buildMCPRegistryToolName", () => {
 });
 
 describe("MCPServerManager", () => {
+  it("does not start or discover when approval is missing or rejected", async () => {
+    const client = new FakeMCPClient([createMCPTool("never")]);
+    const manager = new MCPServerManager(
+      { test: { command: "node", args: ["server.cjs"] } },
+      new ToolRegistry(),
+      { createClient: () => client },
+    );
+    await manager.startAll();
+    await manager.startAll(async () => false);
+    expect(client.connected).toBe(false);
+    expect(manager.getSummary()).toEqual({ servers: 0, tools: 0 });
+  });
+
   it("starts stdio servers through injected clients and registers discovered tools", async () => {
     const registry = new ToolRegistry();
     const filesystem = new FakeMCPClient([
@@ -93,7 +110,7 @@ describe("MCPServerManager", () => {
       { createClient: () => filesystem },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     expect(filesystem.connected).toBe(true);
     expect(registry.has("mcp_filesystem_read_file")).toBe(true);
@@ -129,7 +146,7 @@ describe("MCPServerManager", () => {
       { createClient: () => lookupClient },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     const registered = registry.get("mcp_my-server_lookup");
     expect(registered).toBeDefined();
@@ -170,7 +187,7 @@ describe("MCPServerManager", () => {
         },
       );
 
-      await manager.startAll();
+      await manager.startAll(async () => true);
 
       expect(createdServers).toEqual([]);
       expect(warnings.join("\n")).toContain(serverName);
@@ -196,7 +213,7 @@ describe("MCPServerManager", () => {
       { createClient: (serverName: string) => clients[serverName] },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
     await manager.stopAll();
 
     expect(clients.one.closed).toBe(true);
@@ -221,8 +238,8 @@ describe("MCPServerManager", () => {
       },
     );
 
-    await manager.startAll();
-    await manager.startAll();
+    await manager.startAll(async () => true);
+    await manager.startAll(async () => true);
 
     expect(clients).toHaveLength(1);
     expect(clients[0].connected).toBe(true);
@@ -253,7 +270,7 @@ describe("MCPServerManager", () => {
       },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     expect(registry.list()).toEqual(["mcp_filesystem_a_b"]);
     expect(manager.getSummary()).toEqual({ servers: 1, tools: 1 });
@@ -274,7 +291,7 @@ describe("MCPServerManager", () => {
       { createClient: () => client },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
     expect(registry.has("mcp_filesystem_lookup")).toBe(true);
 
     await manager.stopAll();
@@ -294,7 +311,7 @@ describe("MCPServerManager", () => {
       { createClient: () => client },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     const toolName = "mcp_filesystem_lookup";
     const mcpTool = registry.get(toolName);
@@ -322,7 +339,7 @@ describe("MCPServerManager", () => {
       },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     expect(registry.registerCalls).toBe(2);
     expect(client.connected).toBe(true);
@@ -349,7 +366,7 @@ describe("MCPServerManager", () => {
       },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     expect(client.connected).toBe(true);
     expect(client.closed).toBe(true);
@@ -383,7 +400,7 @@ describe("MCPServerManager", () => {
       { createClient: () => client },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     await expect(registry.get("mcp_filesystem_lookup")?.execute({})).resolves.toEqual({
       success: true,
@@ -414,7 +431,7 @@ describe("MCPServerManager", () => {
       { createClient: () => client },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     await expect(registry.get("mcp_renderer_render")?.execute({})).resolves.toEqual({
       success: true,
@@ -444,7 +461,7 @@ describe("MCPServerManager", () => {
       { createClient: () => client },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     const result = await registry.get("mcp_filesystem_lookup")?.execute({});
     expect(result?.success).toBe(false);
@@ -470,7 +487,7 @@ describe("MCPServerManager", () => {
       { createClient: () => client },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     const result = await registry.get("mcp_filesystem_lookup")?.execute({});
     expect(result?.success).toBe(false);
@@ -505,7 +522,7 @@ describe("MCPServerManager", () => {
       },
     );
 
-    await manager.startAll();
+    await manager.startAll(async () => true);
 
     expect(warnings.join("\n")).toContain("broken");
     expect(warnings.join("\n")).toContain("spawn failed");
@@ -513,6 +530,55 @@ describe("MCPServerManager", () => {
     expect(manager.getSummary()).toEqual({ servers: 1, tools: 1 });
   });
 
+  it("取消忽略信号的调用也会关闭连接，清理失败在收尾时补报", async () => {
+    const controller = new AbortController();
+    const client = new FakeMCPClient([createMCPTool("wait")]);
+    client.callTool = () =>
+      new Promise(() => {
+        controller.abort();
+      });
+    client.close = vi.fn().mockRejectedValue(new Error("close failed"));
+    const registry = new ToolRegistry();
+    const manager = new MCPServerManager(
+      { demo: { command: "node", args: ["server.cjs"] } },
+      registry,
+      { createClient: () => client },
+    );
+    await manager.startAll(async () => true);
+    const action = registry
+      .get("mcp_demo_wait")
+      ?.execute({}, { signal: controller.signal, callId: "one" });
+    await expect(action).resolves.toMatchObject({ code: "INTERRUPTED", effect: "unknown" });
+    expect(client.close).toHaveBeenCalledTimes(1);
+    expect(registry.list()).toEqual([]);
+    await expect(manager.stopAll()).rejects.toMatchObject({ code: "CLEANUP_ERROR" });
+  });
+
+  it("超时后标记未知副作用并收回已发现的工具", async () => {
+    vi.useFakeTimers();
+    try {
+      const registry = new ToolRegistry();
+      const client = new FakeMCPClient([createMCPTool("wait")]);
+      client.callTool = () => new Promise(() => {});
+      const manager = new MCPServerManager(
+        { test: { command: "node", args: ["server.cjs"] } },
+        registry,
+        { createClient: () => client },
+      );
+      await manager.startAll(async () => true);
+      const pending = registry.get("mcp_test_wait")?.execute({});
+      await vi.advanceTimersByTimeAsync(30000);
+      await expect(pending).resolves.toMatchObject({
+        success: false,
+        code: "TOOL_TIMEOUT",
+        effect: "unknown",
+      });
+      expect(client.closed).toBe(true);
+      expect(registry.list()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("warns and keeps closing remaining clients when one close fails", async () => {
     const registry = new ToolRegistry();
     const warnings: string[] = [];
@@ -535,9 +601,10 @@ describe("MCPServerManager", () => {
       },
     );
 
-    await manager.startAll();
-    await manager.stopAll();
-
+    await manager.startAll(async () => true);
+    await expect(manager.stopAll()).rejects.toMatchObject({ code: "CLEANUP_ERROR" });
+    await expect(manager.stopAll()).resolves.toBeUndefined();
+    expect(manager.getSummary()).toEqual({ servers: 0, tools: 0 });
     expect(warnings.join("\n")).toContain("broken");
     expect(warnings.join("\n")).toContain("close failed");
     expect(workingClient.closed).toBe(true);

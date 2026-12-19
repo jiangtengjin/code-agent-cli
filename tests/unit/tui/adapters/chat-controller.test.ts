@@ -201,9 +201,11 @@ describe("createTUIChatController", () => {
     const submission = controller.submitTask("Write the app file");
     await flushAsyncWork();
 
+    const id=store.getState().approvals.items[0].id;
+    expect(id).not.toBe("tool-call-1");
     expect(store.getState().approvals.items).toEqual([
       expect.objectContaining({
-        id: "tool-call-1",
+        id,
         status: "pending",
         title: "Confirm write_file",
       }),
@@ -215,15 +217,15 @@ describe("createTUIChatController", () => {
       }),
     ]);
 
-    await expect(controller.executeCommand("/approve tool-call-1")).resolves.toMatchObject({
+    await expect(controller.executeCommand("/approve "+id)).resolves.toMatchObject({
       handled: true,
-      note: "approved: tool-call-1",
+      note: "approved: "+id,
     });
     await submission;
 
     expect(store.getState().approvals.items).toEqual([
       expect.objectContaining({
-        id: "tool-call-1",
+        id,
         status: "approved_once",
       }),
     ]);
@@ -435,7 +437,7 @@ describe("createTUIChatController", () => {
   it("edits, validates, and saves config from shell commands", async () => {
     const tempDir = await mkdtemp(join(tmpdir(), "code-agent-tui-config-"));
     const configPath = join(tempDir, "config.jsonc");
-    writeConfigFile(configPath, config);
+    writeConfigFile(configPath,{model:{...config.model!,apiKey:"${CODE_AGENT_API_KEY}"}});
 
     const emitter = new InteractionEventEmitter();
     const store = createShellStore({ emitter });
@@ -665,7 +667,8 @@ describe("createTUIChatController", () => {
     // 中文「取消」应命中拒绝分支：不再调用 provider，且状态回到 idle
     const result = await controller.submitTask("取消");
 
-    expect(result.detail).toBe("Plan cancelled.");
+    expect(result.detail).toContain("PLAN_DISCARDED");
+    expect(result.status).toBe("cancelled");
     expect(chat).toHaveBeenCalledTimes(callsBeforeCancel);
     expect(store.getState().currentSession?.status).toBe("idle");
 

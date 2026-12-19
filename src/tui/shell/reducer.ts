@@ -36,7 +36,7 @@ function toMessageEntry(
   event: Extract<InteractionEvent, { type: "message.added" }>,
 ): ShellMessageEntry {
   return {
-    id: `${event.createdAt}:${event.message.role}`,
+    id: `${event.seq ?? event.createdAt}:${event.message.role}`,
     createdAt: event.createdAt,
     role: event.message.role,
     text: flattenMessageContent(event.message.content),
@@ -145,6 +145,8 @@ function upsertTask(
 
 function reduceInteractionEvent(state: ShellState, event: InteractionEvent): ShellState {
   switch (event.type) {
+    case "run.warning":
+      return { ...state, lastWarning: event.message, lastEventAt: event.createdAt };
     case "message.added":
       // 子 agent 的消息与工具调用不进主时间线——这正是上下文隔离的收益所在：
       // 主界面看到的应与主 agent 上下文里看到的一致。子 agent 的进展通过
@@ -188,6 +190,7 @@ function reduceInteractionEvent(state: ShellState, event: InteractionEvent): She
       return {
         ...state,
         tasks: upsertTask(state.tasks, event),
+        ...(isMainAgentEvent(event) ? { runDetail: event.task.detail } : {}),
         lastEventAt: event.createdAt,
       };
     case "session.changed":
@@ -209,6 +212,9 @@ function reduceInteractionEvent(state: ShellState, event: InteractionEvent): She
             items: [],
           },
           tasks: [],
+          lastWarning: undefined,
+          runDetail: undefined,
+          activeRunId: undefined,
           lastEventAt: event.createdAt,
         };
       }
@@ -271,9 +277,10 @@ function reduceInteractionEvent(state: ShellState, event: InteractionEvent): She
 }
 
 export function reduceShellState(
-  state: ShellState = createInitialShellState(),
+  previous: ShellState | undefined,
   action: ShellAction,
 ): ShellState {
+  const state = previous ?? createInitialShellState();
   if (action.type === "scene.changed") {
     if (state.activeScene === action.scene) {
       return state;
@@ -285,5 +292,27 @@ export function reduceShellState(
     };
   }
 
-  return reduceInteractionEvent(state, action.event);
+  const { event } = action;
+  if (
+    event.ownerSessionId &&
+    state.currentSession &&
+    event.ownerSessionId !== state.currentSession.id
+  )
+    return state;
+  if (event.seq === undefined) return reduceInteractionEvent(state, event);
+  if (event.seq <= (state.lastSeq ?? 0)) return state;
+  const starting =
+    event.type === "task.updated" &&
+    event.task.status === "running" &&
+    isMainAgentEvent(event) &&
+    event.runId !== state.activeRunId;
+  if (!starting && event.runId !== state.activeRunId) return state;
+  return reduceInteractionEvent(
+    {
+      ...state,
+      lastSeq: event.seq,
+      ...(starting ? { activeRunId: event.runId, lastWarning: undefined } : {}),
+    },
+    event,
+  );
 }

@@ -1,10 +1,19 @@
 import { Box, Text } from "ink";
-import type { ShellChatState, ShellMessageEntry, ShellToolEntry } from "../shell/state.js";
+import { redact, redactText } from "../../utils/redact.js";
+import { AssistantMessage } from "../components/assistant-message.js";
+import type {
+  ShellApprovalEntry,
+  ShellChatState,
+  ShellMessageEntry,
+  ShellToolEntry,
+} from "../shell/state.js";
 
 export interface ChatSceneProps {
   chat: ShellChatState;
+  color?: boolean;
   /** 待审批数量，用于在正文里只留摘要与跳转提示（审批本体在审批中心）。 */
   pendingApprovalCount?: number;
+  pendingApproval?: ShellApprovalEntry;
 }
 
 /** 正文保留的最近条目数，超出部分靠上方滚动历史，避免一次绘制过长。 */
@@ -57,13 +66,13 @@ function formatToolArgs(tool: ShellToolEntry): string {
   }
 
   // 只取首个参数做摘要，完整参数属于审批中心与任务详情的职责。
-  const [key, value] = Object.entries(args)[0];
+  const [key, value] = Object.entries(redact(args))[0];
   const rendered = typeof value === "string" ? value : JSON.stringify(value);
   const trimmed = rendered.length > 48 ? `${rendered.slice(0, 47)}…` : rendered;
   return `${key}=${trimmed}`;
 }
 
-function renderMessage(message: ShellMessageEntry) {
+function renderMessage(message: ShellMessageEntry, color: boolean) {
   // 工具回传消息在时间线上由工具条目本身表达，避免同一件事出现两次。
   if (message.role === "tool" || message.role === "system") {
     return null;
@@ -74,7 +83,11 @@ function renderMessage(message: ShellMessageEntry) {
       <Text color={message.role === "user" ? "cyan" : undefined} bold>
         {ROLE_LABELS[message.role]}
       </Text>
-      <Text>{message.text || "(empty)"}</Text>
+      {message.role === "assistant" ? (
+        <AssistantMessage text={message.text || "(empty)"} color={color} />
+      ) : (
+        <Text>{redactText(message.text) || "(empty)"}</Text>
+      )}
     </Box>
   );
 }
@@ -87,13 +100,13 @@ function renderTool(tool: ShellToolEntry) {
     <Box key={tool.id} flexDirection="column">
       <Box>
         <Text color={TOOL_STATUS_COLORS[tool.status]}>{`${TOOL_STATUS_MARKS[tool.status]} `}</Text>
-        <Text dimColor>{tool.name}</Text>
+        <Text dimColor>{redactText(tool.name)}</Text>
         {argSummary ? <Text dimColor>{`  ${argSummary}`}</Text> : null}
         {tool.requiresApproval && tool.status === "running" ? (
           <Text color="yellow">{"  需审批"}</Text>
         ) : null}
       </Box>
-      {error ? <Text color="red">{`  ${error}`}</Text> : null}
+      {error ? <Text color="red">{`  ${redactText(error)}`}</Text> : null}
     </Box>
   );
 }
@@ -131,23 +144,28 @@ function renderEmptyState() {
   );
 }
 
-export function ChatScene({ chat, pendingApprovalCount = 0 }: ChatSceneProps) {
+export function ChatScene({
+  chat,
+  color = false,
+  pendingApproval,
+  pendingApprovalCount = 0,
+}: ChatSceneProps) {
   const timeline = buildTimeline(chat);
   const visible = timeline.slice(-VISIBLE_ENTRY_COUNT);
   const hiddenCount = timeline.length - visible.length;
 
-  if (timeline.length === 0) {
-    return renderEmptyState();
-  }
-
   return (
     <Box flexDirection="column">
+      {timeline.length === 0 && pendingApprovalCount === 0 ? renderEmptyState() : null}
       {hiddenCount > 0 ? <Text dimColor>{`… 上方还有 ${hiddenCount} 条`}</Text> : null}
       {visible.map((entry) =>
-        entry.kind === "message" ? renderMessage(entry.message) : renderTool(entry.tool),
+        entry.kind === "message" ? renderMessage(entry.message, color) : renderTool(entry.tool),
       )}
       {pendingApprovalCount > 0 ? (
-        <Box marginTop={1}>
+        <Box marginTop={1} flexDirection="column">
+          {pendingApproval ? (
+            <Text bold>{`${pendingApproval.id} · ${redactText(pendingApproval.title)}`}</Text>
+          ) : null}
           <Text color="yellow">{`${pendingApprovalCount} 项动作待审批 — /approvals 处理`}</Text>
         </Box>
       ) : null}

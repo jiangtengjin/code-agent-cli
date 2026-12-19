@@ -1,10 +1,13 @@
+import { resolveTrust } from "../../permissions/trust.js";
 import type { MCPServerConfig } from "../../types/config.js";
 import type { MCPCallToolResult, MCPToolDefinition } from "../../types/mcp.js";
 import type { ToolDefinition, ToolResult } from "../../types/tool.js";
+import { redact, redactText } from "../../utils/redact.js";
 import type { ToolRegistry } from "../registry.js";
 import { MCPClient, type MCPClientLike } from "./client.js";
 
 export interface MCPServerManagerOptions {
+  cwd?: string;
   createClient?: (serverName: string, config: MCPServerConfig) => MCPClientLike;
   onWarning?: (message: string) => void;
 }
@@ -79,7 +82,34 @@ function formatMCPResultError(result: MCPCallToolResult): string {
   return "MCP server returned an error";
 }
 
+async function interruptible<T>(
+  signal: AbortSignal | undefined,
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeout = 30_000,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const scoped = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const timer = setTimeout(
+    () => controller.abort(Object.assign(new Error("MCP 操作超时"), { code: "TOOL_TIMEOUT" })),
+    timeout,
+  );
+  let abort!: () => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    abort = () => reject(scoped.reason);
+    scoped.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    return await Promise.race([interrupted, operation(scoped)]);
+  } finally {
+    clearTimeout(timer);
+    scoped.removeEventListener("abort", abort);
+  }
+}
+
 export class MCPServerManager {
+  private readonly cleanupFailures: string[] = [];
+  private readonly cwd: string;
   private readonly config: Record<string, MCPServerConfig>;
   private readonly createClient: (serverName: string, config: MCPServerConfig) => MCPClientLike;
   private readonly onWarning?: (message: string) => void;
@@ -91,13 +121,18 @@ export class MCPServerManager {
     private readonly registry: ToolRegistry,
     options: MCPServerManagerOptions = {},
   ) {
-    this.config = config ?? {};
+    this.cwd = options.cwd ?? process.cwd();
+    this.config = structuredClone(config ?? {});
     this.createClient =
-      options.createClient ?? ((_serverName, serverConfig) => new MCPClient(serverConfig));
+      options.createClient ??
+      ((_serverName, serverConfig) => new MCPClient(serverConfig, this.cwd));
     this.onWarning = options.onWarning;
   }
 
-  async startAll(): Promise<void> {
+  async startAll(
+    authorize?: (serverName: string, config: MCPServerConfig) => Promise<boolean>,
+    signal?: AbortSignal,
+  ): Promise<void> {
     for (const [serverName, serverConfig] of Object.entries(this.config)) {
       if (this.startedServers.has(serverName)) {
         this.warn(`Skipping MCP server "${serverName}": server is already started.`);
@@ -113,22 +148,35 @@ export class MCPServerManager {
         continue;
       }
 
-      await this.startServer(serverName, serverConfig);
+      signal?.throwIfAborted();
+      const initial = resolveTrust(this.cwd);
+      if (!authorize || !initial.trusted || !(await authorize(serverName, redact(serverConfig)))) {
+        this.warn(`未获启动许可，跳过 MCP 服务 ${serverName}`);
+        continue;
+      }
+      signal?.throwIfAborted();
+      const current = resolveTrust(this.cwd);
+      if (!current.trusted || current.digest !== initial.digest) {
+        this.warn(`工作区信任发生变化，跳过 MCP 服务 ${serverName}`);
+        continue;
+      }
+      await this.startServer(serverName, serverConfig, signal);
     }
   }
 
   async stopAll(): Promise<void> {
+    const releases = [];
     for (const [serverName, startedServer] of this.startedServers) {
-      try {
-        await startedServer.client.close();
-      } catch (error) {
-        this.warn(`Failed to close MCP server "${serverName}": ${formatError(error)}`);
-      }
-
+      this.startedServers.delete(serverName);
       this.cleanupRegisteredTools(startedServer.registeredTools);
+      releases.push(this.closeClient(serverName, startedServer.client));
     }
-
-    this.startedServers.clear();
+    await Promise.all(releases);
+    if (this.cleanupFailures.length) {
+      throw Object.assign(new Error(this.cleanupFailures.splice(0).join("\n")), {
+        code: "CLEANUP_ERROR",
+      });
+    }
   }
 
   getSummary(): MCPSummary {
@@ -138,15 +186,20 @@ export class MCPServerManager {
     };
   }
 
-  private async startServer(serverName: string, serverConfig: MCPServerConfig): Promise<void> {
+  private async startServer(
+    serverName: string,
+    serverConfig: MCPServerConfig,
+    signal?: AbortSignal,
+  ): Promise<void> {
     let client: MCPClientLike | undefined;
     const registeredTools: RegisteredMCPTool[] = [];
 
     try {
-      client = this.createClient(serverName, serverConfig);
-      await client.connect();
-
-      const tools = await client.listTools();
+      const active = this.createClient(serverName, serverConfig);
+      client = active;
+      await interruptible(signal, (scoped) => active.connect(scoped));
+      const tools = await interruptible(signal, (scoped) => active.listTools(scoped));
+      signal?.throwIfAborted();
       for (const tool of tools) {
         const registeredTool = this.registerMCPTool(serverName, client, tool);
 
@@ -161,8 +214,9 @@ export class MCPServerManager {
       this.cleanupRegisteredTools(registeredTools);
 
       if (client !== undefined) {
-        await this.closeAfterStartFailure(serverName, client);
+        await this.closeClient(serverName, client);
       }
+      signal?.throwIfAborted();
     }
   }
 
@@ -182,10 +236,11 @@ export class MCPServerManager {
 
     const toolDefinition: ToolDefinition = {
       name: registryToolName,
-      description: `[MCP ${serverName}/${tool.name}] ${tool.description}`,
-      parameters: getInputSchema(tool),
+      description: redactText(`[MCP ${serverName}/${tool.name}] ${tool.description}`),
+      parameters: redact(getInputSchema(tool)),
       requiresConfirm: true,
-      execute: async (args) => this.executeMCPTool(serverName, tool.name, client, args),
+      execute: async (args, context) =>
+        this.executeMCPTool(serverName, tool.name, client, args, context?.signal),
     };
 
     this.registry.register(toolDefinition);
@@ -202,9 +257,16 @@ export class MCPServerManager {
     toolName: string,
     client: MCPClientLike,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<ToolResult> {
+    if (!resolveTrust(this.cwd).trusted || this.startedServers.get(serverName)?.client !== client)
+      return { success: false, code: "POLICY_DENIED", error: "MCP 服务未授权" };
+    signal?.throwIfAborted();
     try {
-      const result = await client.callTool(toolName, args);
+      const result = redact(
+        await interruptible(signal, (scoped) => client.callTool(toolName, args, scoped)),
+      );
+      signal?.throwIfAborted();
 
       if (result.isError) {
         return {
@@ -218,20 +280,35 @@ export class MCPServerManager {
         data: mapMCPResultData(result),
       };
     } catch (error) {
+      const server = this.startedServers.get(serverName);
+      if (server?.client === client) {
+        this.startedServers.delete(serverName);
+        this.cleanupRegisteredTools(server.registeredTools);
+        await this.closeClient(serverName, client);
+      }
       return {
         success: false,
-        error: `MCP tool ${serverName}/${toolName} failed: ${formatError(error)}`,
+        code: signal?.aborted
+          ? "INTERRUPTED"
+          : (error as { code?: string })?.code === "TOOL_TIMEOUT"
+            ? "TOOL_TIMEOUT"
+            : "EFFECT_UNKNOWN",
+        status: signal?.aborted ? "cancelled" : "failed",
+        effect: "unknown",
+        error: redactText(`MCP tool ${serverName}/${toolName} failed: ${formatError(error)}`),
       };
     }
   }
 
-  private async closeAfterStartFailure(serverName: string, client: MCPClientLike): Promise<void> {
+  private async closeClient(serverName: string, client: MCPClientLike): Promise<void> {
     try {
-      await client.close();
+      await interruptible(undefined, () => client.close(), 5000);
     } catch (error) {
-      this.warn(
-        `Failed to close MCP server "${serverName}" after startup error: ${formatError(error)}`,
+      const message = redactText(
+        `Failed to close MCP server "${serverName}": ${formatError(error)}`,
       );
+      this.cleanupFailures.push(message);
+      this.warn(message);
     }
   }
 
@@ -246,6 +323,6 @@ export class MCPServerManager {
   }
 
   private warn(message: string): void {
-    this.onWarning?.(message);
+    this.onWarning?.(redactText(message));
   }
 }

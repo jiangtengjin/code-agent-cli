@@ -1,11 +1,64 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { dropLastGrapheme, wrapColumns } from "../../../../src/tui/shell/columns.js";
 import {
   SHELL_SHORTCUT_HINTS,
   type ShortcutContext,
+  createKeyDecoder,
   dispatchShortcut,
   isPrintableText,
   normalizeKeyInput,
 } from "../../../../src/tui/shell/shortcuts.js";
+
+describe("流式输入与显示列宽", () => {
+  it("切开的 UTF-8、方向键、CRLF 均只产生一次有效输入", () => {
+    const emit = vi.fn();
+    const decoder = createKeyDecoder(emit);
+    const bytes = Buffer.from("中");
+    for (const value of bytes) decoder.write(Buffer.from([value]));
+    for (const value of ["\x1b", "[", "A", "\r", "\n", "\r\n"]) decoder.write(value);
+    expect(emit.mock.calls.map(([key]) => key)).toEqual([
+      { kind: "text", text: "中" },
+      { kind: "arrow", direction: "up" },
+      { kind: "enter" },
+      { kind: "enter" },
+    ]);
+    decoder.dispose();
+  });
+
+  it("括号粘贴即使逐字节输入也不得触发 Y、方向键、Ctrl+C 或回车", () => {
+    const emit = vi.fn();
+    const decoder = createKeyDecoder(emit);
+    for (const byte of Buffer.from("\x1b[200~Y\r\n/approve A123456\n中文\x1b[A\x03\x1b[201~")) {
+      decoder.write(Buffer.from([byte]));
+    }
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit).toHaveBeenCalledWith({ kind: "paste", text: "Y\n/approve A123456\n中文" });
+    decoder.dispose();
+  });
+
+  it("独立 Esc 可返回，卸载后取消待处理的 Esc", () => {
+    vi.useFakeTimers();
+    try {
+      const emit = vi.fn();
+      const decoder = createKeyDecoder(emit);
+      decoder.write("\x1b");
+      vi.runAllTimers();
+      expect(emit).toHaveBeenCalledWith({ kind: "escape" });
+      decoder.write("\x1b");
+      decoder.dispose();
+      vi.runAllTimers();
+      expect(emit).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("按完整字素删除并按显示宽度折行", () => {
+    expect(dropLastGrapheme("中👩🏽‍💻")).toBe("中");
+    expect(dropLastGrapheme("中e\u0301")).toBe("中");
+    expect(wrapColumns("ab登录👩🏽‍💻\n路径", 4)).toEqual(["ab登", "录👩🏽‍💻", "路径"]);
+  });
+});
 
 describe("normalizeKeyInput", () => {
   it("recognizes the escape key", () => {

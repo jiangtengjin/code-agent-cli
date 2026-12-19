@@ -1,3 +1,4 @@
+import { localCommands } from "../../core/local.js";
 import type { TUIPanel, TUIScene } from "../types.js";
 
 /**
@@ -161,7 +162,7 @@ export const SHELL_SLASH_COMMANDS: readonly ShellSlashCommand[] = [
     name: "approve",
     description: "批准一条待审批动作",
     group: "session",
-    argHint: "<id>",
+    argHint: "[id] [session|persistent|verify]",
     keywords: ["批准", "同意", "放行"],
   },
   {
@@ -209,6 +210,7 @@ export const SHELL_SLASH_COMMANDS: readonly ShellSlashCommand[] = [
     argHint: "<scene>",
     keywords: ["跳转", "切换场景", "导航"],
   },
+  ...localCommands.map(([name, description]) => ({ name, description, group: "session" as const })),
 ];
 
 const SLASH_COMMAND_NAMES = SHELL_SLASH_COMMANDS.map((command) => command.name);

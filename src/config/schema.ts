@@ -75,3 +75,16 @@ export const ConfigSchema = z.object({
   agents: AgentsConfigSchema.optional(),
   systemPrompt: z.string().optional(),
 });
+
+export const ConfigLayerSchema = ConfigSchema.extend({
+  model: LLMConfigSchema.partial().optional(),
+  models: z.record(LLMConfigSchema.partial()).optional(),
+});
+
+export function validateConfig(value: unknown, partial = false): void {
+  const result = (partial ? ConfigLayerSchema : ConfigSchema).safeParse(value);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    throw new Error(`配置字段不合法：${issue.path.join(".")}`);
+  }
+}

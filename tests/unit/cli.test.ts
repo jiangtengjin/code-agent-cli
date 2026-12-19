@@ -7,6 +7,7 @@ const cliMocks = vi.hoisted(() => ({
   startChat: vi.fn(),
   startInteractiveShell: vi.fn(),
   setupWizard: vi.fn(),
+  configExists: vi.fn(() => true),
 }));
 
 const configMocks = vi.hoisted(() => ({
@@ -41,6 +42,10 @@ vi.mock("../../src/config/wizard.js", () => ({
   setupWizard: cliMocks.setupWizard,
 }));
 
+vi.mock("../../src/config/manager.js", () => ({
+  configExists: cliMocks.configExists,
+}));
+
 vi.mock("../../src/cli/config.js", () => ({
   configEdit: configMocks.configEdit,
   configGet: configMocks.configGet,
@@ -72,6 +77,9 @@ describe("CLI command framework", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setInteractiveTerminal(true);
+    // clearAllMocks 会清掉 mockReturnValue，需显式恢复默认值
+    cliMocks.configExists.mockReturnValue(true);
+    cliMocks.setupWizard.mockResolvedValue(true);
     cliMocks.resolve.mockResolvedValue({
       model: { provider: "deepseek", model: "test", apiKey: "sk-test" },
     });
@@ -103,7 +111,7 @@ describe("CLI command framework", () => {
     const initCmd = program.commands.find((cmd) => cmd.name() === "init");
 
     expect(initCmd).toBeDefined();
-    expect(initCmd?.description()).toBe("在当前项目初始化配置文件");
+    expect(initCmd?.description()).toBe("初始化或重新配置模型");
   });
 
   it("includes the config subcommand", () => {
@@ -183,7 +191,7 @@ describe("CLI command framework", () => {
     await program.parseAsync(["--prompt", "hello"], { from: "user" });
 
     expect(cliMocks.resolve).toHaveBeenCalledWith(expect.objectContaining({ prompt: "hello" }));
-    expect(cliMocks.runPrompt).toHaveBeenCalledWith(config, "hello");
+    expect(cliMocks.runPrompt).toHaveBeenCalledWith(config, "hello",expect.objectContaining({prompt:"hello"}));
     expect(cliMocks.startChat).not.toHaveBeenCalled();
     expect(cliMocks.startInteractiveShell).not.toHaveBeenCalled();
   });
@@ -304,17 +312,61 @@ describe("CLI command framework", () => {
     });
   });
 
-  it("routes init into the settings scene in an interactive terminal", async () => {
-    const config = { model: { provider: "deepseek", model: "test", apiKey: "sk-test" } };
-    cliMocks.resolve.mockResolvedValue(config);
+  it("always runs the wizard for init, even with an existing config", async () => {
+    // init 的语义是「（重新）配置」，不该因已有配置就改去开面板——用户想切模型
+    // 时点菜单比记 /config set 命令友好得多
+    cliMocks.configExists.mockReturnValue(true);
+    cliMocks.setupWizard.mockResolvedValue(true);
     const program = createProgram();
 
     await program.parseAsync(["init"], { from: "user" });
 
-    expect(cliMocks.startInteractiveShell).toHaveBeenCalledWith(config, {
-      initialScene: "settings",
-    });
-    expect(cliMocks.setupWizard).not.toHaveBeenCalled();
+    expect(cliMocks.setupWizard).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs the wizard for init on first use as well", async () => {
+    cliMocks.configExists.mockReturnValue(false);
+    cliMocks.setupWizard.mockResolvedValue(true);
+    const program = createProgram();
+
+    await program.parseAsync(["init"], { from: "user" });
+
+    expect(cliMocks.setupWizard).toHaveBeenCalledTimes(1);
+  });
+
+  it("enters the chat shell right after the wizard completes", async () => {
+    // 配完还要用户再敲一次命令是多余的一步
+    const config = { model: { provider: "glm", model: "glm-4.6", apiKey: "sk-test" } };
+    cliMocks.resolve.mockResolvedValue(config);
+    cliMocks.setupWizard.mockResolvedValue(true);
+    const program = createProgram();
+
+    await program.parseAsync(["init"], { from: "user" });
+
+    expect(cliMocks.setupWizard).toHaveBeenCalledTimes(1);
+    // 配置在向导里刚写盘，shell 启动时会重新读取，故能拿到新配置
+    expect(cliMocks.startInteractiveShell).toHaveBeenCalledWith(config);
+  });
+
+  it("does not enter the shell when the wizard did not write a config", async () => {
+    cliMocks.setupWizard.mockResolvedValue(false);
+    const program = createProgram();
+
+    await program.parseAsync(["init"], { from: "user" });
+
+    expect(cliMocks.startInteractiveShell).not.toHaveBeenCalled();
+  });
+
+  it("does not enter the shell after init outside an interactive terminal", async () => {
+    // 非交互场景（CI、管道）启动 TUI 会污染输出流
+    setInteractiveTerminal(false);
+    cliMocks.setupWizard.mockResolvedValue(true);
+    const program = createProgram();
+
+    await program.parseAsync(["init"], { from: "user" });
+
+    expect(cliMocks.setupWizard).toHaveBeenCalledTimes(1);
+    expect(cliMocks.startInteractiveShell).not.toHaveBeenCalled();
   });
 
   it("falls back to config list for the bare config command outside an interactive terminal", async () => {

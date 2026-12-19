@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { loadAgentDefinitions } from "../../agents/loader.js";
 import { createSpawnAgentTool } from "../../agents/spawn.js";
 import { getGlobalConfigPath, loadConfigFile, writeConfigFile } from "../../config/manager.js";
+import { refreshWorkspaceConfig } from "../../config/resolver.js";
+import { executeLocal, isLocal, trustStatus } from "../../core/local.js";
+import { type RunResult, asFailure, describeRun } from "../../core/result.js";
+import { coordinateRun, newRun } from "../../core/run.js";
 import { InteractionEventBridge } from "../../interaction/bridge.js";
 import { InteractionEventEmitter } from "../../interaction/emitter.js";
 import type {
@@ -13,9 +18,10 @@ import { createTrackedMessagesHandler, toToolCall } from "../../interaction/runt
 import { CostTracker } from "../../llm/cost-tracker.js";
 import type { LLMProvider } from "../../llm/provider.js";
 import { createProviderFromConfig } from "../../llm/registry.js";
-import type { ModeHandler, ModeRunResult, RunContext } from "../../modes/handler.js";
-import { executeApprovedPlan } from "../../modes/plan.js";
+import type { RunContext } from "../../modes/handler.js";
 import { ModeRouter } from "../../modes/router.js";
+import { ApprovalService } from "../../permissions/approval.js";
+import { resolveTrust } from "../../permissions/trust.js";
 import { createTaskTiming } from "../../session/execution.js";
 import { SessionPersistence } from "../../session/persistence.js";
 import {
@@ -36,6 +42,7 @@ import type { PlanState } from "../../types/plan.js";
 import type { LLMMessage, LLMToolCall } from "../../types/provider.js";
 import type { SessionState, SessionStatus, SessionSummary } from "../../types/session.js";
 import type { ToolResult } from "../../types/tool.js";
+import { redact, redactText } from "../../utils/redact.js";
 import { findShellCommand, resolveSceneQuery } from "../shell/router.js";
 import type { TUIScene } from "../types.js";
 
@@ -68,12 +75,14 @@ export interface TUIChatController {
   initialize(options?: TUIChatControllerInitializeOptions): Promise<void>;
   submitTask(input: string): Promise<TUIChatSubmitResult>;
   executeCommand(input: string): Promise<TUICommandResult>;
-  dispose(): void;
+  interrupt?(): "cancel" | "exit" | "force";
+  dispose(): void | Promise<void>;
 }
 
 export interface TUIChatSubmitResult {
   taskId: string;
-  status: "completed" | "awaiting_approval" | "failed";
+  status: "completed" | "awaiting_approval" | "failed" | "blocked" | "cancelled" | "incomplete";
+  outcome: RunResult["outcome"];
   detail?: string;
 }
 
@@ -81,15 +90,22 @@ type ChatPersistence = Pick<
   SessionPersistence,
   "initialize" | "updateStatus" | "handleMessagesChanged" | "handlePlanStateChanged"
 > &
-  Partial<Pick<SessionPersistence, "hydrate">>;
+  Partial<
+    Pick<
+      SessionPersistence,
+      | "hydrate"
+      | "recordRun"
+      | "getChanges"
+      | "checkpointSession"
+      | "recordCall"
+      | "release"
+      | "reviewRequired"
+      | "confirmedActions"
+      | "decideReview"
+    >
+  >;
 
 type ReviewScanner = () => Promise<ReviewFinding[]>;
-
-type PendingApproval = {
-  taskId?: string;
-  taskTitle?: string;
-  resolve: (approved: boolean) => void;
-};
 
 export interface TUIChatControllerDependencies {
   eventEmitter?: InteractionEventEmitter;
@@ -106,27 +122,13 @@ export interface TUIChatControllerDependencies {
   now?: () => string;
   createTaskId?: () => string;
   createSessionId?: () => string;
-  mcpManager?: Pick<MCPServerManager, "startAll">;
+  mcpManager?: Pick<MCPServerManager, "startAll"> & Partial<Pick<MCPServerManager, "stopAll">>;
   sessionsStorePath?: string;
   configPath?: string;
   reviewScanner?: ReviewScanner;
 }
 
-const PLAN_APPROVAL_INPUTS = new Set(["y", "yes", "确认", "执行", "继续"]);
-const PLAN_REJECT_INPUTS = new Set(["n", "no", "取消", "停止"]);
 const MODE_NAMES: ChatMode[] = ["normal", "auto", "plan", "edit"];
-
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isPlanApprovalInput(input: string): boolean {
-  return PLAN_APPROVAL_INPUTS.has(input.trim().toLowerCase());
-}
-
-function isPlanRejectInput(input: string): boolean {
-  return PLAN_REJECT_INPUTS.has(input.trim().toLowerCase());
-}
 
 function tokenizeCommand(input: string): string[] {
   const tokens: string[] = [];
@@ -176,6 +178,11 @@ function setConfigValue(config: Config, path: string, value: unknown): void {
     .map((segment) => segment.trim())
     .filter(Boolean);
 
+  if (
+    segments.some((name) => ["constructor", "__proto__", "prototype"].includes(name)) ||
+    segments.join(".") !== path
+  )
+    throw new Error("非法配置字段");
   if (segments.length === 0) {
     throw new Error("Config path cannot be empty.");
   }
@@ -306,18 +313,21 @@ class DefaultTUIChatController implements TUIChatController {
 
   private provider?: LLMProvider;
   private toolRegistry?: ToolRegistry;
-  private mcpManager?: Pick<MCPServerManager, "startAll">;
+  private mcpManager?: Pick<MCPServerManager, "startAll"> &
+    Partial<Pick<MCPServerManager, "stopAll">>;
   private sessionStore?: SessionStore;
   private initialized?: Promise<void>;
   private runtimeSession?: SessionState;
   private lastSessionDigest?: string;
   private lastRuntimeDigest?: string;
+  private abort?: AbortController;
   private activeSubmission?: Promise<TUIChatSubmitResult>;
   private messages: LLMMessage[] = [];
   private pendingPlan?: PlanState;
   private status: SessionStatus = "idle";
   private mode: ChatMode;
-  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly approvals: ApprovalService;
+  private closing?: Promise<void>;
   private activeTask?: {
     id: string;
     title: string;
@@ -326,6 +336,7 @@ class DefaultTUIChatController implements TUIChatController {
   private activeRunContext?: RunContext;
   /** 子 agent 运行实例 id → 定义名，用于 task 行标题 */
   private readonly subAgentTitles = new Map<string, string>();
+  private originalConfig?: string;
   private savedConfig?: Config;
   private draftConfig?: Config;
 
@@ -343,6 +354,7 @@ class DefaultTUIChatController implements TUIChatController {
     this.createTaskId = dependencies.createTaskId ?? randomUUID;
     this.createSessionId = dependencies.createSessionId ?? randomUUID;
     this.cwd = dependencies.cwd ?? process.cwd();
+    this.approvals = new ApprovalService(this.interaction, this.cwd);
     this.mode = (config.mode as ChatMode) ?? "normal";
     this.sessionsStorePath = dependencies.sessionsStorePath ?? config.sessions?.storePath;
     this.configPath = dependencies.configPath ?? getGlobalConfigPath();
@@ -353,6 +365,7 @@ class DefaultTUIChatController implements TUIChatController {
         enabled: config.sessions?.enabled !== false,
         storePath: this.sessionsStorePath,
         kind: "interactive",
+        onSessionChange: () => this.approvals.clearSession(),
         cwd: this.cwd,
         usageTracker: this.usageTracker,
         costTracker: this.costTracker,
@@ -369,6 +382,7 @@ class DefaultTUIChatController implements TUIChatController {
 
   async initialize(options: TUIChatControllerInitializeOptions = {}): Promise<void> {
     await this.ensureInitialized();
+    this.emitRuntimeUsage();
 
     if (options.startOptions?.continueLast || options.startOptions?.resumeLast) {
       await this.restoreLatestSession(options.startOptions);
@@ -391,15 +405,26 @@ class DefaultTUIChatController implements TUIChatController {
       throw new Error("Cannot submit an empty task.");
     }
 
-    if (this.activeSubmission) {
+    if (this.closing) throw new Error("已退出");
+    if (this.abort || this.activeSubmission || this.approvals.size) {
       throw new Error("A task is already running in the TUI shell.");
     }
 
-    const taskId = this.createTaskId();
-    const submission = this.runTask(taskId, trimmed).finally(() => {
-      this.activeSubmission = undefined;
-      this.activeTask = undefined;
-    });
+    const taskId = this.pendingPlan?.taskId ?? this.createTaskId();
+    this.abort = new AbortController();
+    const run = newRun(taskId);
+    const submission = this.ensureInitialized()
+      .then(() => this.ensureRuntimeSession())
+      .then((session) =>
+        this.emitter.duringRun(session.sessionId, run.runId, () =>
+          this.runTask(taskId, trimmed, run),
+        ),
+      )
+      .finally(() => {
+        this.activeSubmission = undefined;
+        this.abort = undefined;
+        this.activeTask = undefined;
+      });
     this.activeSubmission = submission;
     return submission;
   }
@@ -420,13 +445,65 @@ class DefaultTUIChatController implements TUIChatController {
     // 这里只处理归一后的规范名，避免两处各记一份别名表。
     const canonical = command ? (findShellCommand(command)?.name ?? command) : command;
 
+    const revoke = (canonical === "permissions" || canonical === "trust") && args[0] === "revoke";
+    if (revoke && this.abort) {
+      this.abort.abort();
+      this.approvals.cancel();
+    }
+    if (
+      !revoke &&
+      (this.abort || this.activeSubmission || this.approvals.size) &&
+      ![
+        "goto",
+        "approve",
+        "reject",
+        "tasks",
+        "approvals",
+        "cancel",
+        "diff",
+        "rules",
+        "mcp",
+      ].includes(canonical ?? "")
+    )
+      return { handled: true, note: "任务执行中，请先完成或取消" };
+    if (isLocal(trimmed) && canonical !== "cancel") {
+      const abort = new AbortController();
+      const readOnly = revoke || ["rules", "diff"].includes(canonical ?? "");
+      if (!readOnly) this.abort = abort;
+      try {
+        if (["checkpoint", "init"].includes(canonical ?? "")) await this.ensureRuntimeSession();
+        const note = await executeLocal(trimmed, {
+          cwd: this.cwd,
+          approvals: this.approvals,
+          signal: abort.signal,
+          interactive: true,
+          persistence: this.persistence,
+          reset: () => this.syncTrust(true),
+        });
+        this.emitRuntimeUsage();
+        return { handled: true, note };
+      } catch (error) {
+        return { handled: true, note: (error as Error).message ?? String(error) };
+      } finally {
+        if (this.abort === abort) this.abort = undefined;
+      }
+    }
     switch (canonical) {
+      case "cancel":
+        this.interrupt();
+        return { handled: true, note: "已请求中断" };
       case "goto":
         return this.runGotoCommand(args);
       case "approve":
-        return this.resolvePendingApproval(args[0], true);
       case "reject":
-        return this.resolvePendingApproval(args[0], false);
+        if (args.length > (canonical === "approve" ? 2 : 1))
+          return { handled: true, note: "审批参数有误" };
+        return {
+          handled: true,
+          note: this.approvals.resolve(canonical === "approve", args[0], args[1], (call) => {
+            if (this.activeRunContext) this.activeRunContext.verificationCall = call.id;
+          }),
+        };
       case "resume":
         if (args.length === 0) {
           await this.refreshResumeCatalog();
@@ -461,43 +538,100 @@ class DefaultTUIChatController implements TUIChatController {
     }
   }
 
-  dispose(): void {
-    for (const [requestId, approval] of this.pendingApprovals) {
-      approval.resolve(false);
-      this.pendingApprovals.delete(requestId);
-    }
+  interrupt(): "exit" | "force" | "cancel" {
+    if (!this.abort) return "exit";
+    if (this.abort.signal.aborted) return "force";
+    this.abort.abort();
+    this.approvals.cancel();
+    return "cancel";
   }
-
-  private async runTask(taskId: string, input: string): Promise<TUIChatSubmitResult> {
-    await this.ensureInitialized();
-    await this.ensureRuntimeSession();
-
+  dispose() {
+    this.closing ??= (async () => {
+      this.abort?.abort();
+      this.approvals.cancel();
+      this.approvals.clearSession();
+      try {
+        await this.activeSubmission;
+      } finally {
+        await this.mcpManager?.stopAll?.();
+      }
+    })();
+    return this.closing;
+  }
+  private async syncTrust(force = false) {
+    if (!(await refreshWorkspaceConfig(this.config)) && !force) return;
+    await this.mcpManager?.stopAll?.();
+    this.approvals.clearSession();
+    this.provider = undefined;
+    this.mcpManager = undefined;
+    this.toolRegistry = undefined;
+  }
+  private async runTask(
+    taskId: string,
+    input: string,
+    run: RunResult,
+  ): Promise<TUIChatSubmitResult> {
+    const title = this.pendingPlan?.originalTask ?? input;
     this.activeTask = {
       id: taskId,
-      title: input,
+      title,
     };
 
     this.interaction.taskUpdated({
       id: taskId,
-      title: input,
+      title,
       status: "running",
       mode: this.mode,
     });
-    await this.updateStatus("running");
 
+    let provider: LLMProvider;
+    try {
+      await this.syncTrust();
+      provider = this.getProvider();
+    } catch (error) {
+      const outcome = asFailure(error, "CONFIG_ERROR", this.abort?.signal);
+      const detail = redactText(outcome.message);
+      this.interaction.taskUpdated({
+        id: taskId,
+        title,
+        status: outcome.kind,
+        mode: this.mode,
+        detail,
+      });
+      return { taskId, status: outcome.kind, detail, outcome };
+    }
     const handler = this.modeRouter.getHandler(this.mode);
-    let lastWarning: string | undefined;
 
-    const runContext = {
-      provider: this.getProvider(),
+    const abort = this.abort;
+    if (!abort) throw new Error("任务未启动");
+    const runContext: RunContext = {
+      run,
+      cwd: this.cwd,
+      abortSignal: abort.signal,
+      managed: !this.dependencies.toolRegistry,
+      changes: this.persistence.getChanges?.bind(this.persistence),
+      release: () => this.persistence.release?.() ?? Promise.resolve(),
+      onCall: (call) => this.persistence.recordCall?.(call) ?? Promise.resolve(),
+      onRunChanged: async (r, final) => {
+        if (final && this.runtimeSession) {
+          this.runtimeSession.lastRun = structuredClone(r);
+          this.emitSessionSummary();
+        }
+        await this.persistence.recordRun?.(r, final);
+      },
+      provider,
       toolRegistry: this.getToolRegistry(),
       messages: this.messages,
       config: this.config,
+      approvals: this.approvals,
+      review: this.persistence.reviewRequired?.(),
+      confirmedActions: this.persistence.confirmedActions?.(),
+      mcp: () => this.getMCPManager(),
       usageTracker: this.usageTracker,
       costTracker: this.costTracker,
       timing: createTaskTiming(),
-      skipConfirm: Boolean(this.config.yolo),
-      confirmToolCall: (toolCall: LLMToolCall) => this.confirmToolCall(toolCall),
+      skipConfirm: false,
+      confirmToolCall: (call, preview) => this.confirmToolCall(call, abort.signal, preview),
       onMessagesChanged: async (nextMessages: LLMMessage[]) => {
         this.messages = [...nextMessages];
         await this.trackedMessages.handleMessagesChanged(this.messages);
@@ -512,6 +646,7 @@ class DefaultTUIChatController implements TUIChatController {
         await this.updateStatus(status, reason);
       },
       output: {
+        onToolPrepared: (call) => this.interaction.toolPrepared(call),
         onToolStart: (toolCall: LLMToolCall) => {
           this.interaction.toolStarted(
             toToolCall(toolCall),
@@ -522,7 +657,8 @@ class DefaultTUIChatController implements TUIChatController {
           this.interaction.toolFinished(toToolCall(toolCall), result);
         },
         onWarning: (message: string) => {
-          lastWarning = message;
+          this.interaction.warning(message);
+          run.diagnostics.push({ code: "WARNING", message });
         },
       },
     };
@@ -530,40 +666,12 @@ class DefaultTUIChatController implements TUIChatController {
     this.activeRunContext = runContext;
 
     try {
-      const result = await this.executeTaskInput(input, handler, runContext);
-      const taskStatus = result.reachedLimit
-        ? "failed"
-        : result.planState
-          ? "awaiting_approval"
-          : "completed";
-      const detail = result.reachedLimit
-        ? (lastWarning ?? "Reached max execution steps.")
-        : result.detail;
-
-      this.interaction.taskUpdated({
-        id: taskId,
-        title: input,
-        status: taskStatus,
-        mode: this.mode,
-        detail,
-      });
-
-      return {
-        taskId,
-        status: taskStatus,
-        detail,
-      };
-    } catch (error) {
-      await this.updateStatus("idle");
-      const detail = getErrorMessage(error);
-      this.interaction.taskUpdated({
-        id: taskId,
-        title: input,
-        status: "failed",
-        mode: this.mode,
-        detail,
-      });
-      throw error;
+      const result = await coordinateRun(input, handler, runContext, this.pendingPlan);
+      const status =
+        result.outcome.kind === "awaiting_plan" ? "awaiting_approval" : result.outcome.kind;
+      const detail = describeRun(result);
+      this.interaction.taskUpdated({ id: taskId, title, status, mode: this.mode, detail });
+      return { taskId, status, detail, outcome: result.outcome };
     } finally {
       // 任务结束后不再允许派生子 agent
       this.activeRunContext = undefined;
@@ -571,99 +679,20 @@ class DefaultTUIChatController implements TUIChatController {
     }
   }
 
-  private async confirmToolCall(toolCall: LLMToolCall): Promise<boolean> {
-    this.interaction.approvalRequested({
-      id: toolCall.id,
-      toolCall: toToolCall(toolCall),
-      title: `Confirm ${toolCall.name}`,
-      summary: JSON.stringify(toolCall.args),
-      risk: "high",
-      workingDirectory: this.cwd,
-    });
-
-    if (this.activeTask) {
+  private async confirmToolCall(call: LLMToolCall, signal: AbortSignal, preview?: string) {
+    const task = this.activeTask;
+    if (task)
       this.interaction.taskUpdated({
-        id: this.activeTask.id,
-        title: this.activeTask.title,
+        ...task,
+        mode: this.mode,
         status: "awaiting_approval",
-        mode: this.mode,
-        detail: `Awaiting approval for ${toolCall.name}`,
+        detail: `待审批 ${call.name}`,
       });
-    }
-
-    const approved = await new Promise<boolean>((resolve) => {
-      this.pendingApprovals.set(toolCall.id, {
-        taskId: this.activeTask?.id,
-        taskTitle: this.activeTask?.title,
-        resolve,
-      });
-    });
-
-    if (approved && this.activeTask) {
-      this.interaction.taskUpdated({
-        id: this.activeTask.id,
-        title: this.activeTask.title,
-        status: "running",
-        mode: this.mode,
-      });
-    }
-
+    const approved = await this.approvals.ask(call, signal, preview);
+    if (task && approved)
+      this.interaction.taskUpdated({ ...task, mode: this.mode, status: "running" });
     return approved;
   }
-
-  private async executeTaskInput(
-    input: string,
-    handler: ModeHandler,
-    runContext: Parameters<ModeHandler["run"]>[1],
-  ): Promise<ModeRunResult & { detail?: string }> {
-    if (this.mode === "plan" && this.pendingPlan) {
-      if (isPlanApprovalInput(input)) {
-        const approvedPlan = this.pendingPlan;
-        const result = await executeApprovedPlan(approvedPlan, runContext, handler.maxIterations);
-        this.pendingPlan = undefined;
-        await this.persistence.handlePlanStateChanged(undefined);
-        await this.updateStatus("idle");
-        return {
-          ...result,
-          detail: "Plan approved and executed.",
-        };
-      }
-
-      if (isPlanRejectInput(input)) {
-        this.pendingPlan = undefined;
-        await this.persistence.handlePlanStateChanged(undefined);
-        await this.updateStatus("idle");
-        this.emitSessionSummary();
-        return {
-          iterations: 0,
-          reachedLimit: false,
-          detail: "Plan cancelled.",
-        };
-      }
-
-      const result = await handler.run(
-        `${this.pendingPlan.originalTask}\n\nUser feedback: ${input}`,
-        runContext,
-      );
-      this.pendingPlan = result.planState;
-      await this.persistence.handlePlanStateChanged(result.planState);
-      await this.updateStatus("awaiting_plan_approval");
-      return {
-        ...result,
-        detail: result.planState?.summary,
-      };
-    }
-
-    const result = await handler.run(input, runContext);
-    this.pendingPlan = result.planState;
-    await this.persistence.handlePlanStateChanged(result.planState);
-    await this.updateStatus(result.planState ? "awaiting_plan_approval" : "idle");
-    return {
-      ...result,
-      detail: result.planState?.summary,
-    };
-  }
-
   private async runReviewCommand(): Promise<TUICommandResult> {
     const findings = await this.reviewScanner();
     this.interaction.reviewFindingsReady(findings);
@@ -701,9 +730,8 @@ class DefaultTUIChatController implements TUIChatController {
         throw new Error("Config snapshot is not loaded.");
       }
 
-      writeConfigFile(this.configPath, this.draftConfig);
-      this.savedConfig = cloneConfig(this.draftConfig);
-      this.publishConfigState();
+      writeConfigFile(this.configPath, this.draftConfig, this.originalConfig);
+      await this.loadConfigSnapshot();
       return {
         handled: true,
         note: "config saved",
@@ -764,6 +792,7 @@ class DefaultTUIChatController implements TUIChatController {
       throw new Error(`Unknown mode: ${nextMode}`);
     }
 
+    if (this.pendingPlan) throw new Error("请先继续或取消未完成计划");
     this.mode = nextMode;
     this.emitSessionSummary();
     return {
@@ -806,38 +835,6 @@ class DefaultTUIChatController implements TUIChatController {
     };
   }
 
-  private async resolvePendingApproval(
-    requestId: string | undefined,
-    approved: boolean,
-  ): Promise<TUICommandResult> {
-    if (!requestId) {
-      throw new Error("Approval id is required.");
-    }
-
-    const pendingApproval = this.pendingApprovals.get(requestId);
-    if (!pendingApproval) {
-      throw new Error(`Approval not found: ${requestId}`);
-    }
-
-    this.pendingApprovals.delete(requestId);
-    this.interaction.approvalResolved(requestId, approved ? "approved_once" : "rejected");
-    if (!approved && pendingApproval.taskId && pendingApproval.taskTitle) {
-      this.interaction.taskUpdated({
-        id: pendingApproval.taskId,
-        title: pendingApproval.taskTitle,
-        status: "failed",
-        mode: this.mode,
-        detail: `Approval rejected: ${requestId}`,
-      });
-    }
-    pendingApproval.resolve(approved);
-
-    return {
-      handled: true,
-      note: `${approved ? "approved" : "rejected"}: ${requestId}`,
-    };
-  }
-
   private async refreshResumeCatalog(
     startOptions: TUIChatControllerStartOptions = {},
   ): Promise<void> {
@@ -852,7 +849,7 @@ class DefaultTUIChatController implements TUIChatController {
     const workspace = await this.getWorkspaceInfo();
     const sessions = await sessionStore.listSessions({
       workspaceKey: startOptions.resumeAll ? undefined : workspace.key,
-      kind: "interactive",
+      kind: this.config.sessions?.includePromptSessions ? undefined : "interactive",
     });
     this.interaction.resumeCatalogUpdated({
       items: sessions.map((session) => mapSessionToResumeItem(session)),
@@ -870,7 +867,7 @@ class DefaultTUIChatController implements TUIChatController {
     const workspace = await this.getWorkspaceInfo();
     const summary = await sessionStore.findLatestSession({
       workspaceKey: workspace.key,
-      kind: "interactive",
+      kind: this.config.sessions?.includePromptSessions ? undefined : "interactive",
       includeAllWorkspaces: Boolean(startOptions.resumeAll),
     });
     if (!summary) {
@@ -897,7 +894,7 @@ class DefaultTUIChatController implements TUIChatController {
     const workspace = await this.getWorkspaceInfo();
     const summary = await sessionStore.findSessionByQuery(normalizedQuery, {
       workspaceKey: workspace.key,
-      kind: "interactive",
+      kind: this.config.sessions?.includePromptSessions ? undefined : "interactive",
       includeAllWorkspaces: Boolean(startOptions.resumeAll),
     });
     if (!summary) {
@@ -936,6 +933,33 @@ class DefaultTUIChatController implements TUIChatController {
       this.interaction.messageAdded(message);
     }
     this.trackedMessages.setTrackedCount(this.messages.length);
+    if (restoredSession.review) {
+      const call = restoredSession.review;
+      this.interaction.messageAdded({
+        role: "assistant",
+        content: `待核对 ${call.name} ${call.at} ${call.target} /reconcile ${call.callId} applied|not-applied`,
+      });
+    }
+    const last = restoredSession.lastRun;
+    if (last) {
+      const status =
+        last.outcome.kind === "awaiting_plan" ? "awaiting_approval" : last.outcome.kind;
+      this.interaction.taskUpdated({
+        id: last.taskId,
+        title: restoredSession.title,
+        status,
+        mode: this.mode,
+        detail: describeRun(last),
+      });
+    }
+    if (
+      restoredSession.workspaceIdentity &&
+      restoredSession.workspaceIdentity === resolveTrust(this.cwd).identity
+    ) {
+      const lines = await this.persistence.getChanges?.().reconcile();
+      if (lines?.length)
+        this.interaction.messageAdded({ role: "assistant", content: lines.join("\n") });
+    }
     this.interaction.resumeLoaded(restoredSession.sessionId, {
       resumedFromInterrupted: normalized.resumedFromInterrupted,
       forkedFromSessionId: restoredSession.parentSessionId,
@@ -952,24 +976,21 @@ class DefaultTUIChatController implements TUIChatController {
       now,
     });
 
-    await sessionStore.saveSession(forked);
     await sessionStore.appendEvent(forked.sessionId, {
       type: "fork",
       createdAt: now,
       parentSessionId: source.sessionId,
     });
+    await sessionStore.saveSession(forked);
 
     return forked;
   }
 
   private async loadConfigSnapshot(): Promise<void> {
-    let loadedConfig: Config;
-    try {
-      loadedConfig = loadConfigFile(this.configPath);
-    } catch {
-      loadedConfig = cloneConfig(this.config);
-    }
-
+    this.originalConfig = existsSync(this.configPath)
+      ? readFileSync(this.configPath, "utf8")
+      : "{}";
+    const loadedConfig = loadConfigFile(this.configPath);
     this.savedConfig = cloneConfig(loadedConfig);
     this.draftConfig = cloneConfig(loadedConfig);
     this.publishConfigState();
@@ -980,7 +1001,7 @@ class DefaultTUIChatController implements TUIChatController {
       return;
     }
 
-    const diff = createConfigDiff(this.savedConfig, this.draftConfig);
+    const diff = createConfigDiff(redact(this.savedConfig), redact(this.draftConfig));
     this.interaction.configSnapshotUpdated({
       filePath: this.configPath,
       config: cloneConfig(this.draftConfig),
@@ -995,12 +1016,6 @@ class DefaultTUIChatController implements TUIChatController {
     if (!this.initialized) {
       this.initialized = (async () => {
         await this.persistence.initialize();
-        if (!this.dependencies.mcpManager && !this.config.mcpServers) {
-          return;
-        }
-
-        const mcpManager = this.getMCPManager();
-        await mcpManager.startAll();
       })();
     }
 
@@ -1061,9 +1076,10 @@ class DefaultTUIChatController implements TUIChatController {
    */
   private emitRuntimeUsage(): void {
     const runtime = {
+      trust: trustStatus(this.cwd),
       modelName: this.config.model?.model ?? "n/a",
       usage: this.usageTracker.snapshot(),
-      cost: this.costTracker.snapshot(),
+      cost: this.costTracker.hasUnpricedModels() ? undefined : this.costTracker.snapshot(),
     };
     const digest = JSON.stringify(runtime);
     if (digest === this.lastRuntimeDigest) {
@@ -1164,7 +1180,7 @@ class DefaultTUIChatController implements TUIChatController {
           this.subAgentTitles.set(agentId, definition.name);
           this.interaction.taskUpdated({
             id: agentId,
-            title: `${definition.name}: ${task.slice(0, 60)}`,
+            title: `${definition.name}: ${redactText(task).slice(0, 60)}`,
             status: "running",
             mode: this.mode,
           });
@@ -1192,12 +1208,14 @@ class DefaultTUIChatController implements TUIChatController {
     );
   }
 
-  private getMCPManager(): Pick<MCPServerManager, "startAll"> {
+  private getMCPManager(): Pick<MCPServerManager, "startAll"> &
+    Partial<Pick<MCPServerManager, "stopAll">> {
     if (!this.mcpManager) {
       this.mcpManager =
         this.dependencies.mcpManager ??
         new MCPServerManager(this.config.mcpServers, this.getToolRegistry(), {
-          onWarning: () => undefined,
+          cwd: this.cwd,
+          onWarning: (message) => this.interaction.warning(message),
         });
     }
 

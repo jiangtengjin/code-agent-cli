@@ -18,6 +18,7 @@ export interface ModelCostSnapshot extends LLMUsage {
 }
 
 export interface CostSnapshot {
+  unpricedModels?: string[];
   currency: string;
   totalCost: number;
   byModel: Record<string, ModelCostSnapshot>;
@@ -132,7 +133,8 @@ export class CostTracker {
     return {
       currency: this.totals.currency,
       totalCost: this.totals.totalCost,
-      byModel: { ...this.totals.byModel },
+      byModel: structuredClone(this.totals.byModel),
+      ...(this.unpricedModels.size ? { unpricedModels: [...this.unpricedModels] } : {}),
     };
   }
 
@@ -142,6 +144,10 @@ export class CostTracker {
       return;
     }
 
+    this.unpricedModels.clear();
+    for (const name of snapshot.unpricedModels ??
+      Object.keys(snapshot.byModel).filter((model) => !this.pricing[model]))
+      this.unpricedModels.add(name);
     this.totals.currency = snapshot.currency;
     this.totals.totalCost = snapshot.totalCost;
     this.totals.byModel = Object.fromEntries(
@@ -151,6 +157,7 @@ export class CostTracker {
   }
 
   reset(): void {
+    this.unpricedModels.clear();
     this.totals.currency = "¥";
     this.totals.totalCost = 0;
     this.totals.byModel = {};
@@ -167,9 +174,18 @@ export class CostTracker {
 }
 
 export function formatCostSnapshot(snapshot: CostSnapshot): string {
-  const lines = ["Cost usage", `Total cost: ${formatCost(snapshot.totalCost, snapshot.currency)}`];
+  const lines = [
+    "Cost usage",
+    snapshot.unpricedModels?.length
+      ? "费用无法完整估算"
+      : `Total cost: ${formatCost(snapshot.totalCost, snapshot.currency)}`,
+  ];
 
   for (const [modelName, usage] of Object.entries(snapshot.byModel)) {
+    if (snapshot.unpricedModels?.includes(modelName)) {
+      lines.push(`${modelName} · ${usage.totalTokens} tokens · 未计价`);
+      continue;
+    }
     lines.push(
       `${modelName}: ${usage.totalTokens} tokens, ${formatCost(usage.cost, snapshot.currency)}`,
     );

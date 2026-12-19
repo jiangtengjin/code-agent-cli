@@ -1,3 +1,4 @@
+import { redact } from "./redact.js";
 /**
  * 日志工具
  *
@@ -14,18 +15,18 @@ export function setDebug(enabled: boolean): void {
 
 export function debug(...args: unknown[]): void {
   if (isDebug) {
-    console.error(PREFIX, "[debug]", ...args);
+    console.error(PREFIX, "[debug]", ...redact(args));
   }
 }
 
 export function info(...args: unknown[]): void {
-  console.error(PREFIX, "[info]", ...args);
+  console.error(PREFIX, "[info]", ...redact(args));
 }
 
 export function warn(...args: unknown[]): void {
-  console.error(PREFIX, "[warn]", ...args);
+  console.error(PREFIX, "[warn]", ...redact(args));
 }
 
 export function error(...args: unknown[]): void {
-  console.error(PREFIX, "[error]", ...args);
+  console.error(PREFIX, "[error]", ...redact(args));
 }
